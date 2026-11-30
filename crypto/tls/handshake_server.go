@@ -182,6 +182,11 @@ func (c *Conn) readClientHello(ctx context.Context) (*clientHelloMsg, *echServer
 	c.ticketKeys = originalConfig.ticketKeys(configForClient)
 
 	clientVersions := clientHello.supportedVersions
+	if c.config.personality().ignoresSupportedVersions() {
+		// A stack older than RFC 8446 negotiates from the legacy field alone.
+		// See Personality.IgnoreSupportedVersions.
+		clientVersions = nil
+	}
 	if clientHello.vers >= VersionTLS13 && len(clientVersions) == 0 {
 		// RFC 8446 4.2.1 indicates when the supported_versions extension is not sent,
 		// compatible servers MUST negotiate TLS 1.2 or earlier if supported, even
@@ -195,7 +200,12 @@ func (c *Conn) readClientHello(ctx context.Context) (*clientHelloMsg, *echServer
 	}
 	c.vers, ok = c.config.mutualVersion(roleServer, c.quic != nil, clientVersions)
 	if !ok {
-		c.sendAlert(alertProtocolVersion)
+		// A personality may answer "too new" differently from "too old".
+		policy := c.config.personality().unsupportedVersion()
+		if aboveCeiling(clientVersions, c.config.maxSupportedVersion(roleServer, c.quic != nil)) {
+			policy = c.config.personality().unsupportedVersionAbove()
+		}
+		c.refuse(policy, alertProtocolVersion)
 		return nil, nil, fmt.Errorf("tls: client offered only unsupported versions: %x", clientVersions)
 	}
 	c.haveVers = true
@@ -212,6 +222,10 @@ func (c *Conn) readClientHello(ctx context.Context) (*clientHelloMsg, *echServer
 	if c.vers != VersionTLS13 && (ech != nil && !ech.inner) {
 		c.sendAlert(alertIllegalParameter)
 		return nil, nil, errors.New("tls: Encrypted Client Hello cannot be used pre-TLS 1.3")
+	}
+
+	if err := c.applyPersonalityToClientHello(clientHello); err != nil {
+		return nil, nil, err
 	}
 
 	return clientHello, ech, nil
@@ -404,10 +418,16 @@ func (hs *serverHandshakeState) pickCipherSuite() error {
 	c := hs.c
 
 	preferenceList := c.config.cipherSuites(isAESGCMPreferred(hs.clientHello.cipherSuites))
+	// A personality's own preference order is applied strictly: the stack
+	// being modelled picks by its own ranking, not by the client's order or by
+	// what this machine happens to accelerate.
+	if p := c.config.personality(); p != nil && len(p.CipherSuitePreference) > 0 {
+		preferenceList = intersectSuites(p.CipherSuitePreference, preferenceList)
+	}
 
 	hs.suite = selectCipherSuite(preferenceList, hs.clientHello.cipherSuites, hs.cipherSuiteOk)
 	if hs.suite == nil {
-		c.sendAlert(alertHandshakeFailure)
+		c.refuse(c.config.personality().noCommonCipherSuite(), alertHandshakeFailure)
 		return fmt.Errorf("tls: no cipher suite supported by both client and server; client offered: %x",
 			hs.clientHello.cipherSuites)
 	}
@@ -572,6 +592,9 @@ func (hs *serverHandshakeState) doResumeHandshake() error {
 	// secret and it's potentially encrypted with the same key, to help the
 	// client avoid cross-connection tracking from a network observer.
 	hs.hello.ticketSupported = true
+	if p := c.config.personality(); p != nil {
+		p.applyToServerHello(hs.hello, c.config.time(), c.config.rand())
+	}
 	hs.finishedHash = newFinishedHash(c.vers, hs.suite)
 	hs.finishedHash.discardHandshakeBuffer()
 	if err := transcriptMsg(hs.clientHello, &hs.finishedHash); err != nil {
@@ -607,6 +630,14 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 	hs.hello.ticketSupported = hs.clientHello.ticketSupported && !c.config.SessionTicketsDisabled
 	hs.hello.cipherSuite = hs.suite.id
 
+	// The ServerHello is complete here, and is written a few lines down; this
+	// is the last point at which a personality can change what it says, and it
+	// is still before the master secret is derived, so turning off extended
+	// master secret here turns it off for the connection too.
+	if p := c.config.personality(); p != nil {
+		p.applyToServerHello(hs.hello, c.config.time(), c.config.rand())
+	}
+
 	hs.finishedHash = newFinishedHash(hs.c.vers, hs.suite)
 	if c.config.ClientAuth == NoClientCert {
 		// No need to keep a full record of the handshake if client
@@ -616,6 +647,11 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 	if err := transcriptMsg(hs.clientHello, &hs.finishedHash); err != nil {
 		return err
 	}
+	// Windows packs the whole of this flight into one record, where this
+	// package gives each message its own; a personality can ask for that. See
+	// Personality.CoalesceHandshakeFlight.
+	c.startHandshakeFlight()
+
 	if _, err := hs.c.writeHandshakeRecord(hs.hello, &hs.finishedHash); err != nil {
 		return err
 	}
@@ -689,13 +725,20 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 		return err
 	}
 
+	if err := c.flushHandshakeFlight(); err != nil {
+		return err
+	}
+
 	if _, err := c.flush(); err != nil {
 		return err
 	}
 
 	var pub crypto.PublicKey // public key for client auth, if any
 
-	msg, err := c.readHandshake(&hs.finishedHash)
+	// The server's flight is out and it is the client's turn; a personality may
+	// have something to say to a client that ends the stream here instead. See
+	// Personality.HalfCloseAlert.
+	msg, err := c.readAfterFlight(&hs.finishedHash)
 	if err != nil {
 		return err
 	}

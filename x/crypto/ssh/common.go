@@ -429,6 +429,12 @@ type DirectionAlgorithms struct {
 	Cipher      string
 	MAC         string
 	compression string
+
+	// legacy lets this direction run the legacy algorithms (legacy.go);
+	// set only when the Config carries a Personality.
+	legacy bool
+	// closeOnCorrupt fails a corrupt CBC packet at once (Personality).
+	closeOnCorrupt bool
 }
 
 // rekeyBytes returns a rekeying intervals in bytes.
@@ -440,6 +446,9 @@ func (a *DirectionAlgorithms) rekeyBytes() int64 {
 	case CipherAES128CTR, CipherAES192CTR, CipherAES256CTR, CipherAES128GCM, CipherAES256GCM, InsecureCipherAES128CBC:
 		return 16 * (1 << 32)
 
+	}
+	if legacyWideBlock[a.Cipher] {
+		return 16 * (1 << 32)
 	}
 
 	// For others, stick with RFC 4253 recommendation to rekey after 1 Gb of data.
@@ -535,6 +544,10 @@ type Config struct {
 	// The allowed MAC algorithms. If unspecified then a sensible default is
 	// used. Unsupported values are silently ignored.
 	MACs []string
+
+	// Personality, on a server, replaces the advertised algorithm lists,
+	// EXT_INFO and authentication method list. See Personality.
+	Personality *Personality
 }
 
 // SetDefaults sets sensible values for unset fields in config. This is

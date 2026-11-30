@@ -109,6 +109,9 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 	c := hs.c
 
 	hs.hello = new(serverHelloMsg)
+	// Set early so that a HelloRetryRequest, which is built and sent before
+	// the ServerHello, carries the same extension order.
+	hs.hello.personality = c.config.personality()
 
 	// TLS 1.3 froze the ServerHello.legacy_version field, and uses
 	// supported_versions instead. See RFC 8446, sections 4.1.3 and 4.2.1.
@@ -184,6 +187,11 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 	if fips140tls.Required() {
 		preferenceList = allowedCipherSuitesTLS13FIPS
 	}
+	// A personality's own TLS 1.3 preference order, where this package
+	// otherwise has one fixed ranking and ignores Config.CipherSuites.
+	if p := c.config.personality(); p != nil && len(p.CipherSuitePreferenceTLS13) > 0 {
+		preferenceList = intersectSuites(p.CipherSuitePreferenceTLS13, preferenceList)
+	}
 	for _, suiteID := range preferenceList {
 		hs.suite = mutualCipherSuiteTLS13(hs.clientHello.cipherSuites, suiteID)
 		if hs.suite != nil {
@@ -191,7 +199,7 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 		}
 	}
 	if hs.suite == nil {
-		c.sendAlert(alertHandshakeFailure)
+		c.refuse(c.config.personality().noCommonCipherSuite(), alertHandshakeFailure)
 		return fmt.Errorf("tls: no cipher suite supported by both client and server; client offered: %x",
 			hs.clientHello.cipherSuites)
 	}
@@ -211,8 +219,16 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 	preferredGroups = slices.DeleteFunc(preferredGroups, func(group CurveID) bool {
 		return !slices.Contains(hs.clientHello.supportedCurves, group)
 	})
+	// A personality may serve the one finite-field group this package
+	// implements, which no Go TLS offers by default. It goes after every curve
+	// the two sides share, so a client offering a curve still gets the curve;
+	// it is reached only by a client that offers nothing else, which is what
+	// the stacks being modelled do. See Personality.FFDHE2048.
+	if c.config.personality().ffdhe2048() && slices.Contains(hs.clientHello.supportedCurves, ffdhe2048Group) {
+		preferredGroups = append(preferredGroups, ffdhe2048Group)
+	}
 	if len(preferredGroups) == 0 {
-		c.sendAlert(alertHandshakeFailure)
+		c.refuse(c.config.personality().noCommonKeyShareGroup(), alertHandshakeFailure)
 		return errors.New("tls: no key exchanges supported by both client and server")
 	}
 	hasKeyShare := func(group CurveID) bool {
@@ -552,6 +568,7 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID) 
 		compressionMethod: hs.hello.compressionMethod,
 		supportedVersion:  hs.hello.supportedVersion,
 		selectedGroup:     selectedGroup,
+		personality:       hs.hello.personality,
 	}
 
 	if hs.echContext != nil {
@@ -737,6 +754,10 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 
 	if err := transcriptMsg(hs.clientHello, hs.transcript); err != nil {
 		return err
+	}
+
+	if p := c.config.personality(); p != nil {
+		p.applyToServerHello(hs.hello, c.config.time(), c.config.rand())
 	}
 
 	if _, err := hs.c.writeHandshakeRecord(hs.hello, hs.transcript); err != nil {
@@ -1132,8 +1153,10 @@ func (hs *serverHandshakeStateTLS13) readClientCertificate() error {
 func (hs *serverHandshakeStateTLS13) readClientFinished() error {
 	c := hs.c
 
-	// finishedMsg is not included in the transcript.
-	msg, err := c.readHandshake(nil)
+	// finishedMsg is not included in the transcript. The server's flight is
+	// out by now, so a client that ends the stream here gets whatever the
+	// personality's stack sends; see Personality.HalfCloseAlert.
+	msg, err := c.readAfterFlight(nil)
 	if err != nil {
 		return err
 	}
