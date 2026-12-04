@@ -42,8 +42,9 @@ func rawKey(pub PublicKey) interface{} {
 		return (ed25519.PublicKey)(k)
 	case *Certificate:
 		return k
-	case *mldsaPublicKey:
-		return k.key
+	}
+	if key, ok := rawKeyMLDSA(pub); ok {
+		return key
 	}
 	panic("unknown key type")
 }

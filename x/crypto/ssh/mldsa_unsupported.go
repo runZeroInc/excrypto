@@ -19,6 +19,10 @@ var errMLDSAUnsupported = fmt.Errorf("ssh: ML-DSA is not available in this build
 
 var errNotMLDSAKey = errors.New("ssh: not an ML-DSA key")
 
+func rawKeyMLDSA(pub PublicKey) (interface{}, bool) {
+	return nil, false
+}
+
 func parseMLDSA(in []byte, algo string) (out PublicKey, rest []byte, err error) {
 	return nil, nil, errMLDSAUnsupported
 }

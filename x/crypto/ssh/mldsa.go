@@ -65,6 +65,14 @@ type mldsaPublicKey struct {
 	key *mldsa.PublicKey
 }
 
+func rawKeyMLDSA(pub PublicKey) (interface{}, bool) {
+	key, ok := pub.(*mldsaPublicKey)
+	if !ok {
+		return nil, false
+	}
+	return key.key, true
+}
+
 func (k *mldsaPublicKey) Type() string {
 	return mldsaKeyAlgo(k.key.Parameters())
 }

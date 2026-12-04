@@ -39,6 +39,22 @@ import (
 //	go mod download -json boringssl.googlesource.com/boringssl.git@latest
 const boringsslModVer = "v0.0.0-20261008002628-fdcd735858aa"
 
+func requireBogoToolchain(t *testing.T) {
+	t.Helper()
+	version := runtime.Version()
+	if !strings.HasPrefix(version, "go1.") {
+		return
+	}
+	parts := strings.Split(strings.TrimPrefix(version, "go1."), ".")
+	if len(parts) == 0 {
+		t.Skip("cannot determine Go toolchain version for BoringSSL Bogo tests")
+	}
+	minor, err := strconv.Atoi(parts[0])
+	if err == nil && minor < 27 {
+		t.Skipf("BoringSSL Bogo snapshot %s requires Go 1.27 or newer (running %s)", boringsslModVer, version)
+	}
+}
+
 var (
 	port   = flag.String("port", "", "")
 	server = flag.Bool("server", false, "")
@@ -727,6 +743,7 @@ func TestBogoSuiteFIPSEMS(t *testing.T) {
 // parsed results. extraEnv is appended to the runner's environment, which is
 // inherited by the shim processes it spawns.
 func runBogoSuite(t *testing.T, filter string, extraEnv []string) bogoResults {
+	requireBogoToolchain(t)
 	if testing.Short() {
 		t.Skip("skipping in short mode")
 	}
