@@ -7,6 +7,7 @@ package upki
 import (
 	"io"
 	"os"
+	"path/filepath"
 )
 
 func readFilterFile(path string) ([]byte, error) {
@@ -19,5 +20,10 @@ func readFilterFile(path string) ([]byte, error) {
 }
 
 func openCacheFile(path string) (*os.File, error) {
-	return os.Open(path)
+	dir, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return dir.Open(filepath.Base(path))
 }

@@ -579,6 +579,9 @@ func TestSystemVerify(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skipf("skipping verify test using system APIs on %q", runtime.GOOS)
 	}
+	if os.Getenv("GITHUB_ACTIONS") != "" {
+		t.Skip("system certificate fixtures are not installed in GitHub Actions Windows runners")
+	}
 
 	for _, test := range verifyTests {
 		t.Run(test.name, func(t *testing.T) {
