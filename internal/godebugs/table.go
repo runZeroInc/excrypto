@@ -72,7 +72,7 @@ var All = []Info{
 	{Name: "tlssha1", Package: "github.com/runZeroInc/excrypto/crypto/tls", Changed: 25, Old: "1"},
 	{Name: "tlssigalgscert", Package: "github.com/runZeroInc/excrypto/crypto/tls", Changed: 27, Old: "0"},
 	{Name: "tlsunsafeekm", Package: "github.com/runZeroInc/excrypto/crypto/tls", Changed: 22, Old: "1"},
-	{Name: "tlsupki", Package: "github.com/runZeroInc/excrypto/crypto/tls", Changed: 27, Old: "0", Opaque: true},
+	{Name: "tlsupki", Package: "github.com/runZeroInc/excrypto/crypto/tls", Changed: 27, Old: "0"},
 	{Name: "updatemaxprocs", Package: "runtime", Changed: 25, Old: "0"},
 	{Name: "urlmaxqueryparams", Package: "net/url", Changed: 24, Old: "0"},
 	{Name: "urlstrictcolons", Package: "net/url", Changed: 26, Old: "0"},
