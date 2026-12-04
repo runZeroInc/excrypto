@@ -5,11 +5,13 @@ package ecdsa_test
 
 import (
 	"fmt"
-	"testing"
-
 	"github.com/runZeroInc/excrypto/crypto/ecdsa"
 	"github.com/runZeroInc/excrypto/crypto/internal/cryptotest/wycheproof"
+	_ "github.com/runZeroInc/excrypto/crypto/sha256"
+	_ "github.com/runZeroInc/excrypto/crypto/sha3"
+	_ "github.com/runZeroInc/excrypto/crypto/sha512"
 	"github.com/runZeroInc/excrypto/crypto/x509"
+	"testing"
 )
 
 func TestECDSAWycheproof(t *testing.T) {

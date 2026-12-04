@@ -28,8 +28,17 @@ apply_sed() {
 apply_sed 's@go 1\.24@go 1.23@g'
 
 apply_sed 's@"crypto/internal@"github.com/runZeroInc/excrypto/crypto/internal@g'
-apply_sed 's@"internal@"github.com/runZeroInc/excrypto/crypto/internal@g'
-apply_sed 's@github.com/runZeroInc/excrypto/crypto/internal/goarch@github.com/runZeroInc/excrypto/internal/goarch@g'
+apply_sed 's@"internal/abi@"github.com/runZeroInc/excrypto/internal/abi@g'
+apply_sed 's@"internal/bytealg@"github.com/runZeroInc/excrypto/internal/bytealg@g'
+apply_sed 's@"internal/byteorder@"github.com/runZeroInc/excrypto/internal/byteorder@g'
+apply_sed 's@"internal/chacha8rand@"github.com/runZeroInc/excrypto/internal/chacha8rand@g'
+apply_sed 's@"internal/cpu@"github.com/runZeroInc/excrypto/internal/cpu@g'
+apply_sed 's@"internal/godebug@"github.com/runZeroInc/excrypto/internal/godebug@g'
+apply_sed 's@"internal/goarch@"github.com/runZeroInc/excrypto/internal/goarch@g'
+apply_sed 's@"internal/goos@"github.com/runZeroInc/excrypto/internal/goos@g'
+apply_sed 's@"internal/race@"github.com/runZeroInc/excrypto/internal/race@g'
+apply_sed 's@"internal/runtime/sys@"github.com/runZeroInc/excrypto/internal/runtime/sys@g'
+apply_sed 's@"internal/testenv@"github.com/runZeroInc/excrypto/internal/testenv@g'
 
 apply_sed 's@"encoding/asn1"@"github.com/runZeroInc/excrypto/encoding/asn1"@g'
 

@@ -40,7 +40,12 @@ type Conn struct {
 	didResume            bool // whether this connection was a session resumption
 	extendedMasterSecret bool // whether this session used an extended master secret
 	cipherSuite          uint16
-	ocspResponse         []byte // stapled OCSP response
+	ocspResponse         []byte  // stapled OCSP response
+	kexAlgorithm         string  // key exchange algorithm seen in ServerKeyExchange
+	kexCurveID           CurveID // named group seen in ServerKeyExchange
+	kexPrimeBits         int     // DH prime size seen in ServerKeyExchange
+	peerSignatureScheme  utls.SignatureScheme
+	serverExtensions     utls.ServerExtensionsInfo
 	peerCertificates     []*x509.Certificate
 	// verifiedChains contains the certificate chains that we built, as
 	// opposed to the ones presented by the server.
@@ -1102,6 +1107,10 @@ func (c *Conn) ConnectionState() ConnectionState {
 		state.DidResume = c.didResume
 		state.NegotiatedProtocolIsMutual = !c.clientProtocolFallback
 		state.CipherSuite = c.cipherSuite
+		state.CurveID = c.kexCurveID
+		state.KeyExchange = legacyKeyExchangeInfo(c.vers, c.cipherSuite, c.peerCertificates, c.kexAlgorithm, c.kexCurveID, c.kexPrimeBits)
+		state.PeerSignatureScheme = c.peerSignatureScheme
+		state.ServerExtensions = c.serverExtensions
 		state.PeerCertificates = c.peerCertificates
 		state.VerifiedChains = c.verifiedChains
 		state.ServerName = c.serverName
@@ -1125,6 +1134,10 @@ func (c *Conn) ConnectionStateZTLS() utls.ConnectionState {
 		state.NegotiatedProtocol = c.clientProtocol
 		state.DidResume = c.didResume
 		state.CipherSuite = c.cipherSuite
+		state.CurveID = utls.CurveID(c.kexCurveID)
+		state.KeyExchange = legacyKeyExchangeInfo(c.vers, c.cipherSuite, c.peerCertificates, c.kexAlgorithm, c.kexCurveID, c.kexPrimeBits)
+		state.PeerSignatureScheme = c.peerSignatureScheme
+		state.ServerExtensions = c.serverExtensions
 		state.PeerCertificates = c.peerCertificates
 		for _, certs := range c.verifiedChains {
 			state.VerifiedChains = append(state.VerifiedChains, certs)

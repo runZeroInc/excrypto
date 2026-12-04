@@ -12,13 +12,12 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
-	"io"
-	"strings"
-
 	"github.com/runZeroInc/excrypto/crypto/aes"
 	"github.com/runZeroInc/excrypto/crypto/cipher"
 	"github.com/runZeroInc/excrypto/crypto/des"
 	"github.com/runZeroInc/excrypto/crypto/md5"
+	"io"
+	"strings"
 )
 
 type PEMCipher int

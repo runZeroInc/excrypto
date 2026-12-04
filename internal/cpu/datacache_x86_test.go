@@ -7,9 +7,8 @@
 package cpu_test
 
 import (
-	"testing"
-
 	"github.com/runZeroInc/excrypto/internal/cpu"
+	"testing"
 )
 
 // Tests fetching data cache sizes. This test only checks that DataCacheSizes

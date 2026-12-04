@@ -6,15 +6,20 @@ package fipstest
 
 import (
 	"bytes"
-	"os"
-	"path/filepath"
-	"runtime"
-	"testing"
-
+	"fmt"
 	"github.com/runZeroInc/excrypto/crypto/internal/cryptotest"
 	. "github.com/runZeroInc/excrypto/crypto/internal/fips140/check"
+	"github.com/runZeroInc/excrypto/crypto/internal/fips140/check/checktest"
 	"github.com/runZeroInc/excrypto/internal/godebug"
 	"github.com/runZeroInc/excrypto/internal/testenv"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"testing"
+	"unicode"
+	"unsafe"
 )
 
 func TestIntegrityCheck(t *testing.T) {
@@ -34,6 +39,48 @@ func TestIntegrityCheckFailure(t *testing.T) {
 	moduleStatus(t)
 	cryptotest.MustSupportFIPS140(t)
 
+	t.Logf("running modified binary...")
+	cmd := reexecCommand(t, "fips140=on", true, "-test.v", "-test.run=^TestIntegrityCheck$")
+	out, err := cmd.CombinedOutput()
+	t.Logf("running with GODEBUG=fips140=on:\n%s", out)
+	if err == nil {
+		t.Errorf("modified binary did not fail as expected")
+	}
+	if !bytes.Contains(out, []byte("fips140: verification mismatch")) {
+		t.Errorf("modified binary did not fail with expected message")
+	}
+	if bytes.Contains(out, []byte("verified")) {
+		t.Errorf("modified binary did not exit")
+	}
+}
+
+// browserBridge is the path to the browserbridge client binary, to be used to re-exec
+// self-tests. This lets the tests run on the host while exercising a js/wasm
+// module, which can't exec a subprocess. See crypto/internal/fips140test/_browserbridge.
+var browserBridge = os.Getenv("GOBROWSERBRIDGE")
+
+func reexecCommand(t *testing.T, godebug string, corrupt bool, args ...string) *exec.Cmd {
+	if browserBridge == "" {
+		exe := testenv.Executable(t)
+		if corrupt {
+			exe = corruptExecutable(t)
+		}
+		cmd := testenv.Command(t, exe, args...)
+		cmd.Env = append(cmd.Environ(), "GODEBUG="+godebug)
+		return cmd
+	}
+
+	bridgeArgs := []string{"-run"}
+	if corrupt {
+		bridgeArgs = append(bridgeArgs, "-corrupt")
+	}
+	bridgeArgs = append(append(bridgeArgs, "--"), args...)
+	cmd := testenv.Command(t, browserBridge, bridgeArgs...)
+	cmd.Env = append(cmd.Environ(), "GODEBUG="+godebug)
+	return cmd
+}
+
+func corruptExecutable(t *testing.T) string {
 	bin, err := os.ReadFile(testenv.Executable(t))
 	if err != nil {
 		t.Fatal(err)
@@ -56,19 +103,82 @@ func TestIntegrityCheckFailure(t *testing.T) {
 		}
 	}
 
-	t.Logf("running modified binary...")
-	cmd := testenv.Command(t, binPath, "-test.v", "-test.run=^TestIntegrityCheck$")
-	cmd.Env = append(cmd.Environ(), "GODEBUG=fips140=on")
-	out, err := cmd.CombinedOutput()
-	t.Logf("running with GODEBUG=fips140=on:\n%s", out)
-	if err == nil {
-		t.Errorf("modified binary did not fail as expected")
-	}
-	if !bytes.Contains(out, []byte("fips140: verification mismatch")) {
-		t.Errorf("modified binary did not fail with expected message")
-	}
-	if bytes.Contains(out, []byte("verified")) {
-		t.Errorf("modified binary did not exit")
-	}
+	return binPath
 }
 
+func TestIntegrityCheckInfo(t *testing.T) {
+	t.Skip("excrypto build outside GOROOT cannot use the compiler-only ABI intrinsic")
+	cryptotest.MustSupportFIPS140(t)
+
+	// Check that the checktest symbols are initialized properly.
+	if checktest.NOPTRDATA != 1 {
+		t.Errorf("checktest.NOPTRDATA = %d, want 1", checktest.NOPTRDATA)
+	}
+	if checktest.RODATA != 2 {
+		t.Errorf("checktest.RODATA = %d, want 2", checktest.RODATA)
+	}
+	if checktest.DATA.P != &checktest.NOPTRDATA {
+		t.Errorf("checktest.DATA.P = %p, want &checktest.NOPTRDATA (%p)", checktest.DATA.P, &checktest.NOPTRDATA)
+	}
+	if checktest.DATA.X != 3 {
+		t.Errorf("checktest.DATA.X = %d, want 3", checktest.DATA.X)
+	}
+	if checktest.NOPTRBSS != 0 {
+		t.Errorf("checktest.NOPTRBSS = %d, want 0", checktest.NOPTRBSS)
+	}
+	if checktest.BSS != nil {
+		t.Errorf("checktest.BSS = %p, want nil", checktest.BSS)
+	}
+	if p := checktest.PtrStaticData(); p != nil && *p != 10 {
+		t.Errorf("*checktest.PtrStaticData() = %d, want 10", *p)
+	}
+
+	// Check that the checktest symbols are in the right go:fipsinfo sections.
+	sect := func(i int, name string, p unsafe.Pointer) {
+		s := Linkinfo.Sects[i]
+		if !(uintptr(s.Start) <= uintptr(p) && uintptr(p) < uintptr(s.End)) {
+			t.Errorf("checktest.%s (%#x) not in section #%d (%#x..%#x)", name, p, i, s.Start, s.End)
+		}
+	}
+	sect(0, "TEXT", unsafe.Pointer(reflect.ValueOf(checktest.TEXT).Pointer()))
+	if p := checktest.PtrStaticText(); p != nil {
+		sect(0, "StaticText", p)
+	}
+	sect(1, "RODATA", unsafe.Pointer(&checktest.RODATA))
+	sect(2, "NOPTRDATA", unsafe.Pointer(&checktest.NOPTRDATA))
+	if p := checktest.PtrStaticData(); p != nil {
+		sect(2, "StaticData", unsafe.Pointer(p))
+	}
+	sect(3, "DATA", unsafe.Pointer(&checktest.DATA))
+
+	// Check that some symbols are not in FIPS sections.
+	no := func(name string, p unsafe.Pointer, ix ...int) {
+		for _, i := range ix {
+			s := Linkinfo.Sects[i]
+			if uintptr(s.Start) <= uintptr(p) && uintptr(p) < uintptr(s.End) {
+				t.Errorf("%s (%#x) unexpectedly in section #%d (%#x..%#x)", name, p, i, s.Start, s.End)
+			}
+		}
+	}
+
+	// Check that the symbols are not in unexpected sections (that is, no overlaps).
+	no("checktest.TEXT", unsafe.Pointer(reflect.ValueOf(checktest.TEXT).Pointer()), 1, 2, 3)
+	no("checktest.RODATA", unsafe.Pointer(&checktest.RODATA), 0, 2, 3)
+	no("checktest.NOPTRDATA", unsafe.Pointer(&checktest.NOPTRDATA), 0, 1, 3)
+	no("checktest.DATA", unsafe.Pointer(&checktest.DATA), 0, 1, 2)
+
+	// Check that non-FIPS symbols are not in any of the sections.
+	no("fmt.Printf", unsafe.Pointer(reflect.ValueOf(fmt.Printf).Pointer()), 0, 1, 2, 3) // TEXT
+	no("unicode.Categories", unsafe.Pointer(&unicode.Categories), 0, 1, 2, 3)           // BSS
+	no("unicode.ASCII_Hex_Digit", unsafe.Pointer(&unicode.ASCII_Hex_Digit), 0, 1, 2, 3) // DATA
+
+	// Check that we have enough data in total.
+	// On arm64 the fips sections in this test currently total 23 kB.
+	n := uintptr(0)
+	for _, s := range Linkinfo.Sects {
+		n += uintptr(s.End) - uintptr(s.Start)
+	}
+	if n < 16*1024 {
+		t.Fatalf("fips sections not big enough: %d, want at least 16 kB", n)
+	}
+}

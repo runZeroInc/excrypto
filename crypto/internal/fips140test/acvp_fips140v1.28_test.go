@@ -244,6 +244,7 @@ func cmdKtsIfcResponderRandExpCrtAft(h func() hash.Hash) command {
 			d.Add(d, dP).Mod(d, lcm)
 
 			var dkm []byte
+			var err error
 
 			if len(eBytes) < 32/8 || (len(eBytes) == 32/8 && eBytes[0] < 0x80) {
 				// Exponent fits in an int32, use standard PrivateKey.
@@ -251,7 +252,8 @@ func cmdKtsIfcResponderRandExpCrtAft(h func() hash.Hash) command {
 				copy(paddedE[4-len(eBytes):], eBytes)
 				e := new(big.Int).SetUint64(uint64(binary.BigEndian.Uint32(paddedE)))
 
-				priv, err := rsa.NewPrivateKeyWithPrecomputation(nBytes, e, d.Bytes(), pBytes, qBytes, dmp1Bytes, dmq1Bytes, iqmpBytes)
+				var priv *rsa.PrivateKey
+				priv, err = rsa.NewPrivateKeyWithPrecomputation(nBytes, e, d.Bytes(), pBytes, qBytes, dmp1Bytes, dmq1Bytes, iqmpBytes)
 				if err != nil {
 					return nil, fmt.Errorf("failed to create private key: %v", err)
 				}
@@ -262,7 +264,8 @@ func cmdKtsIfcResponderRandExpCrtAft(h func() hash.Hash) command {
 				}
 			} else {
 				// Large exponent, use TestingOnlyLargeExponentPrivateKey.
-				priv, err := rsa.TestingOnlyNewLargeExponentPrivateKeyWithPrecomputation(nBytes, eBytes, d.Bytes(), pBytes, qBytes, dmp1Bytes, dmq1Bytes, iqmpBytes)
+				var priv *rsa.TestingOnlyLargeExponentPrivateKey
+				priv, err = rsa.TestingOnlyNewLargeExponentPrivateKeyWithPrecomputation(nBytes, eBytes, d.Bytes(), pBytes, qBytes, dmp1Bytes, dmq1Bytes, iqmpBytes)
 				if err != nil {
 					return nil, fmt.Errorf("failed to create private key: %v", err)
 				}

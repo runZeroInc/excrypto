@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/runZeroInc/excrypto/crypto/rsa"
+	utls "github.com/runZeroInc/excrypto/crypto/tls"
 )
 
 type discardConn struct {
@@ -136,5 +139,60 @@ func TestCertificateSelection(t *testing.T) {
 	}
 	if n := pointerToIndex(config.getCertificateForName("foo.bar.baz.example.com")); n != 0 {
 		t.Errorf("foo.bar.baz.example.com returned certificate %d, not 0", n)
+	}
+}
+
+func TestLegacyKeyExchangeInfo(t *testing.T) {
+	tests := []struct {
+		suite         uint16
+		wantAlgorithm string
+		wantCurve     CurveID
+		wantSize      int
+	}{
+		{TLS_DHE_RSA_WITH_AES_128_CBC_SHA, "DHE", 0, 2048},
+		{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, "ECDHE", CurveP256, 256},
+		{TLS_RSA_WITH_AES_128_CBC_SHA, "RSA", 0, 0},
+	}
+	for _, test := range tests {
+		t.Run(nameForSuite(test.suite), func(t *testing.T) {
+			config := testConfig.Clone()
+			config.CipherSuites = []uint16{test.suite}
+			c, s := net.Pipe()
+			done := make(chan *Conn, 1)
+			go func() {
+				srv := Server(s, config)
+				if err := srv.Handshake(); err != nil {
+					t.Errorf("server: %v", err)
+				}
+				done <- srv
+				s.Close()
+			}()
+			cli := Client(c, config)
+			if err := cli.Handshake(); err != nil {
+				t.Fatalf("client: %v", err)
+			}
+			srv := <-done
+			c.Close()
+
+			if test.wantAlgorithm == "RSA" {
+				test.wantSize = cli.ConnectionState().PeerCertificates[0].PublicKey.(*rsa.PublicKey).N.BitLen()
+			}
+			for name, state := range map[string]ConnectionState{"client": cli.ConnectionState(), "server": srv.ConnectionState()} {
+				info := state.KeyExchange
+				if name == "server" && test.wantAlgorithm == "RSA" {
+					// RSA size comes from the peer certificate, which this server lacks.
+					continue
+				}
+				if info.Algorithm != test.wantAlgorithm || state.CurveID != test.wantCurve ||
+					info.Curve != utls.CurveID(test.wantCurve) || info.ParameterSize != test.wantSize {
+					t.Errorf("%s: CurveID %v, KeyExchange %+v; want %s curve %v size %d",
+						name, state.CurveID, info, test.wantAlgorithm, test.wantCurve, test.wantSize)
+				}
+			}
+			if ztls := cli.ConnectionStateZTLS(); ztls.KeyExchange != cli.ConnectionState().KeyExchange ||
+				ztls.CurveID != utls.CurveID(test.wantCurve) {
+				t.Errorf("ConnectionStateZTLS: CurveID %v, KeyExchange %+v", ztls.CurveID, ztls.KeyExchange)
+			}
+		})
 	}
 }

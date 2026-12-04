@@ -6,9 +6,16 @@ package tls
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"math/big"
 	"net"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/runZeroInc/excrypto/crypto/rsa"
+	"github.com/runZeroInc/excrypto/crypto/x509"
 )
 
 func TestRoundUp(t *testing.T) {
@@ -18,6 +25,259 @@ func TestRoundUp(t *testing.T) {
 		roundUp(16, 16) != 16 ||
 		roundUp(17, 16) != 32 {
 		t.Error("roundUp broken")
+	}
+}
+
+func TestKeyExchangeInfo(t *testing.T) {
+	tests := []struct {
+		name          string
+		version       uint16
+		cipherSuite   uint16
+		curve         CurveID
+		resumed       bool
+		wantAlgorithm string
+		wantCurveName string
+		wantSize      int
+		wantPQ        bool
+		wantHybrid    bool
+	}{
+		{"ECDHE P-384", VersionTLS12, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, CurveP384, false, "ECDHE", "secp384r1", 384, false, false},
+		{"TLS 1.3 X25519", VersionTLS13, TLS_AES_128_GCM_SHA256, X25519, false, "ECDHE", "x25519", 255, false, false},
+		{"TLS 1.3 hybrid", VersionTLS13, TLS_AES_128_GCM_SHA256, SecP384r1MLKEM1024, false, "ECDHE", "SecP384r1MLKEM1024", 1024, true, true},
+		{"TLS 1.3 ML-KEM", VersionTLS13, TLS_AES_128_GCM_SHA256, MLKEM1024, false, "MLKEM", "MLKEM1024", 1024, true, false},
+		{"TLS 1.3 PSK", VersionTLS13, TLS_AES_128_GCM_SHA256, 0, true, "PSK", "", 0, false, false},
+		{"FFDHE", VersionTLS13, TLS_AES_128_GCM_SHA256, ffdhe2048Group, false, "DHE", "ffdhe2048", 2048, false, false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			info := keyExchangeInfo(test.version, test.cipherSuite, test.curve, test.resumed, nil, nil)
+			if info.Algorithm != test.wantAlgorithm || info.Curve != test.curve || info.CurveName != test.wantCurveName ||
+				info.ParameterSize != test.wantSize || info.PostQuantum != test.wantPQ || info.Hybrid != test.wantHybrid {
+				t.Fatalf("keyExchangeInfo() = %+v, want algorithm=%q curve=%q size=%d pq=%v hybrid=%v",
+					info, test.wantAlgorithm, test.wantCurveName, test.wantSize, test.wantPQ, test.wantHybrid)
+			}
+		})
+	}
+
+	rsaKey := &rsa.PublicKey{N: new(big.Int).Lsh(big.NewInt(1), 3071), E: big.NewInt(65537)}
+	info := keyExchangeInfo(VersionTLS12, TLS_RSA_WITH_AES_128_GCM_SHA256, 0, false,
+		[]*x509.Certificate{{PublicKey: rsaKey}}, nil)
+	if info.Algorithm != "RSA" || info.ParameterSize != 3072 || info.Curve != 0 || info.CurveName != "" {
+		t.Fatalf("RSA key exchange info = %+v, want RSA 3072-bit", info)
+	}
+}
+
+// TestSupportedCurveIDsMatchKeyExchanges checks that SupportedCurveIDs lists
+// exactly the groups keyExchangeForCurveID implements, except the server-only
+// ffdhe2048 group, and that each has a name and a known description.
+func TestSupportedCurveIDsMatchKeyExchanges(t *testing.T) {
+	supported := SupportedCurveIDs()
+	for id := 0; id <= 0xffff; id++ {
+		curve := CurveID(id)
+		_, err := keyExchangeForCurveID(curve)
+		implemented := err == nil && curve != ffdhe2048Group
+		if listed := slices.Contains(supported, curve); listed != implemented {
+			t.Errorf("%v: listed by SupportedCurveIDs = %v, implemented by keyExchangeForCurveID = %v", curve, listed, implemented)
+		}
+	}
+	for _, curve := range supported {
+		if strings.HasPrefix(curve.String(), "CurveID(") {
+			t.Errorf("%#04x has no String name", uint16(curve))
+		}
+		info := CurveInfo(curve)
+		if info.Algorithm == "" || info.CurveName == "" || info.ParameterSize == 0 {
+			t.Errorf("CurveInfo(%v) = %+v, want a complete description", curve, info)
+		}
+		if info.PostQuantum != isPQKeyExchange(curve) || info.PostQuantum != isTLS13OnlyKeyExchange(curve) {
+			t.Errorf("CurveInfo(%v).PostQuantum = %v, disagrees with the package's PQ and TLS 1.3 only lists", curve, info.PostQuantum)
+		}
+	}
+	supported[0] = 0
+	if SupportedCurveIDs()[0] == 0 {
+		t.Error("SupportedCurveIDs returned a shared slice")
+	}
+}
+
+// TestSupportedCurveIDsHandshake completes a handshake with each group
+// SupportedCurveIDs returns, at TLS 1.3 and, where allowed, TLS 1.2.
+func TestSupportedCurveIDsHandshake(t *testing.T) {
+	for _, curve := range SupportedCurveIDs() {
+		versions := []uint16{VersionTLS13}
+		if !CurveInfo(curve).PostQuantum {
+			versions = append(versions, VersionTLS12)
+		}
+		for _, version := range versions {
+			t.Run(fmt.Sprintf("%v/%x", curve, version), func(t *testing.T) {
+				clientConfig := testConfigClient().Clone()
+				clientConfig.CurvePreferences = []CurveID{curve}
+				clientConfig.MinVersion, clientConfig.MaxVersion = version, version
+				serverConfig := testConfigServer().Clone()
+				serverConfig.CurvePreferences = []CurveID{curve}
+				serverState, clientState, err := testHandshake(t, clientConfig, serverConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, state := range []ConnectionState{clientState, serverState} {
+					if state.Version != version || state.CurveID != curve || state.KeyExchange != CurveInfo(curve) {
+						t.Errorf("version %x, CurveID %v, KeyExchange %+v; want %x, %v, %+v",
+							state.Version, state.CurveID, state.KeyExchange, version, curve, CurveInfo(curve))
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestConnectionStateHandshakeDetails(t *testing.T) {
+	t.Run("TLS13", func(t *testing.T) {
+		clientConfig := testConfigClient().Clone()
+		clientConfig.NextProtos = []string{"h2"}
+		serverConfig := testConfigServer().Clone()
+		serverConfig.NextProtos = []string{"h2"}
+		serverState, clientState, err := testHandshake(t, clientConfig, serverConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if clientState.PeerSignatureScheme == 0 || clientState.PeerSignatureScheme != clientState.testingOnlyPeerSignatureAlgorithm {
+			t.Errorf("client PeerSignatureScheme = %v, want the server's CertificateVerify scheme", clientState.PeerSignatureScheme)
+		}
+		if serverState.PeerSignatureScheme != 0 {
+			t.Errorf("server PeerSignatureScheme = %v without a client certificate, want 0", serverState.PeerSignatureScheme)
+		}
+		ext := clientState.ServerExtensions
+		if !slices.Contains(ext.ServerHello, extensionSupportedVersions) || !slices.Contains(ext.ServerHello, extensionKeyShare) {
+			t.Errorf("ServerHello extensions = %v, want supported_versions and key_share", ext.ServerHello)
+		}
+		if want := []uint16{extensionALPN, extensionServerName}; !slices.Equal(ext.EncryptedExtensions, want) {
+			t.Errorf("EncryptedExtensions = %v, want %v", ext.EncryptedExtensions, want)
+		}
+		if ext.HelloRetryRequest != nil || ext.SupportedGroups != nil {
+			t.Errorf("unexpected HelloRetryRequest or supported_groups: %+v", ext)
+		}
+		if serverState.ServerExtensions.ServerHello != nil {
+			t.Errorf("server ServerExtensions = %+v, want empty", serverState.ServerExtensions)
+		}
+	})
+
+	t.Run("HelloRetryRequest", func(t *testing.T) {
+		clientConfig := testConfigClient().Clone()
+		clientConfig.CurvePreferences = []CurveID{X25519, CurveP256}
+		serverConfig := testConfigServer().Clone()
+		serverConfig.CurvePreferences = []CurveID{CurveP256}
+		_, clientState, err := testHandshake(t, clientConfig, serverConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ext := clientState.ServerExtensions
+		if !clientState.HelloRetryRequest || !slices.Contains(ext.HelloRetryRequest, extensionKeyShare) ||
+			!slices.Contains(ext.ServerHello, extensionKeyShare) {
+			t.Errorf("HelloRetryRequest %v, extensions %+v; want key_share in both", clientState.HelloRetryRequest, ext)
+		}
+	})
+
+	t.Run("TLS12", func(t *testing.T) {
+		clientConfig := testConfigClient().Clone()
+		clientConfig.MaxVersion = VersionTLS12
+		clientConfig.CipherSuites = []uint16{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}
+		clientConfig.SignatureSchemes = []SignatureScheme{PKCS1WithSHA512}
+		serverState, clientState, err := testHandshake(t, clientConfig, testConfigServer())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if clientState.PeerSignatureScheme != PKCS1WithSHA512 {
+			t.Errorf("client PeerSignatureScheme = %v, want %v", clientState.PeerSignatureScheme, PKCS1WithSHA512)
+		}
+		if serverState.PeerSignatureScheme != 0 {
+			t.Errorf("server PeerSignatureScheme = %v without a client certificate, want 0", serverState.PeerSignatureScheme)
+		}
+		want := []uint16{extensionRenegotiationInfo, extensionExtendedMasterSecret}
+		for _, id := range want {
+			if !slices.Contains(clientState.ServerExtensions.ServerHello, id) {
+				t.Errorf("ServerHello extensions = %v, want %v included", clientState.ServerExtensions.ServerHello, want)
+			}
+		}
+		if clientState.ServerExtensions.EncryptedExtensions != nil {
+			t.Errorf("TLS 1.2 EncryptedExtensions = %v, want nil", clientState.ServerExtensions.EncryptedExtensions)
+		}
+	})
+
+	t.Run("TLS12RSA", func(t *testing.T) {
+		clientConfig := testConfigClient().Clone()
+		clientConfig.MaxVersion = VersionTLS12
+		clientConfig.CipherSuites = []uint16{TLS_RSA_WITH_AES_128_GCM_SHA256}
+		serverConfig := testConfigServer().Clone()
+		serverConfig.CipherSuites = clientConfig.CipherSuites
+		_, clientState, err := testHandshake(t, clientConfig, serverConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if clientState.PeerSignatureScheme != 0 || clientState.KeyExchange.Algorithm != "RSA" || clientState.KeyExchange.ParameterSize != 2048 {
+			t.Errorf("PeerSignatureScheme %v, KeyExchange %+v; want 0 and RSA 2048", clientState.PeerSignatureScheme, clientState.KeyExchange)
+		}
+	})
+}
+
+func TestClientCipherSuitesTLS13(t *testing.T) {
+	for _, suite := range []uint16{TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256} {
+		t.Run(CipherSuiteName(suite), func(t *testing.T) {
+			clientConfig := testConfigClient().Clone()
+			clientConfig.CipherSuitesTLS13 = []uint16{0x13ff, suite}
+			_, clientState, err := testHandshake(t, clientConfig, testConfigServer())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if clientState.Version != VersionTLS13 || clientState.CipherSuite != suite {
+				t.Errorf("negotiated %x %s, want TLS 1.3 %s", clientState.Version, CipherSuiteName(clientState.CipherSuite), CipherSuiteName(suite))
+			}
+		})
+	}
+
+	clientConfig := testConfigClient().Clone()
+	clientConfig.CipherSuitesTLS13 = []uint16{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}
+	if _, _, err := testHandshake(t, clientConfig, testConfigServer()); err == nil {
+		t.Error("handshake succeeded with no implemented TLS 1.3 suite in CipherSuitesTLS13")
+	}
+}
+
+func TestClientSignatureSchemesTLS13(t *testing.T) {
+	for _, scheme := range []SignatureScheme{PSSWithSHA384, ECDSAWithP256AndSHA256, Ed25519} {
+		t.Run(scheme.String(), func(t *testing.T) {
+			clientConfig := testConfigClient().Clone()
+			clientConfig.SignatureSchemes = []SignatureScheme{scheme}
+			_, clientState, err := testHandshake(t, clientConfig, testConfigServer())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if clientState.PeerSignatureScheme != scheme {
+				t.Errorf("PeerSignatureScheme = %v, want %v", clientState.PeerSignatureScheme, scheme)
+			}
+		})
+	}
+}
+
+func TestEncryptedExtensionsSupportedGroups(t *testing.T) {
+	m := &encryptedExtensionsMsg{alpnProtocol: "h2", supportedCurves: []CurveID{X25519MLKEM768, X25519}}
+	b, err := m.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got encryptedExtensionsMsg
+	if !got.unmarshal(b) {
+		t.Fatal("unmarshal failed")
+	}
+	if !slices.Equal(got.supportedCurves, m.supportedCurves) ||
+		!slices.Equal(got.extensions, []uint16{extensionALPN, extensionSupportedCurves}) {
+		t.Errorf("got curves %v extensions %v", got.supportedCurves, got.extensions)
+	}
+
+	// A malformed supported_groups body is ignored, not rejected.
+	malformed := []byte{typeEncryptedExtensions, 0, 0, 7, 0, 5, 0, byte(extensionSupportedCurves), 0, 1, 0}
+	if !got.unmarshal(malformed) {
+		t.Fatal("malformed supported_groups rejected the message")
+	}
+	if got.supportedCurves != nil || !slices.Equal(got.extensions, []uint16{extensionSupportedCurves}) {
+		t.Errorf("got curves %v extensions %v", got.supportedCurves, got.extensions)
 	}
 }
 
@@ -138,12 +398,12 @@ func TestBrokenCertificateSkipped(t *testing.T) {
 		{name: "SupportsCertificate", buildIndex: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			serverConfig := testConfigServer.Clone()
+			serverConfig := testConfigServer()
 			serverConfig.Certificates = []Certificate{brokenCert, testECDSAP256Cert}
 			if test.buildIndex {
 				serverConfig.BuildNameToCertificate()
 			}
-			clientConfig := testConfigClient.Clone()
+			clientConfig := testConfigClient()
 			_, cs, err := testHandshake(t, clientConfig, serverConfig)
 			if err != nil {
 				t.Fatalf("handshake failed: %v", err)
@@ -163,7 +423,7 @@ func runDynamicRecordSizingTest(t *testing.T, serverConfig *Config) {
 	serverConfig.DynamicRecordSizingDisabled = false
 	tlsConn := Server(serverConn, serverConfig)
 
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	clientConfig.MinVersion = serverConfig.MinVersion
 	clientConfig.MaxVersion = serverConfig.MaxVersion
 	clientConfig.CipherSuites = serverConfig.CipherSuites
@@ -268,7 +528,7 @@ func runDynamicRecordSizingTest(t *testing.T, serverConfig *Config) {
 func TestDynamicRecordSizingWithStreamCipher(t *testing.T) {
 	skipFIPS(t) // No RC4 in FIPS mode.
 
-	config := testConfigServer.Clone()
+	config := testConfigServer()
 	config.MaxVersion = VersionTLS12
 	config.CipherSuites = []uint16{TLS_RSA_WITH_RC4_128_SHA}
 	runDynamicRecordSizingTest(t, config)
@@ -277,21 +537,21 @@ func TestDynamicRecordSizingWithStreamCipher(t *testing.T) {
 func TestDynamicRecordSizingWithCBC(t *testing.T) {
 	skipFIPS(t) // No CBC cipher suites in defaultCipherSuitesFIPS.
 
-	config := testConfigServer.Clone()
+	config := testConfigServer()
 	config.MaxVersion = VersionTLS12
 	config.CipherSuites = []uint16{TLS_RSA_WITH_AES_256_CBC_SHA}
 	runDynamicRecordSizingTest(t, config)
 }
 
 func TestDynamicRecordSizingWithAEAD(t *testing.T) {
-	config := testConfigServer.Clone()
+	config := testConfigServer()
 	config.MaxVersion = VersionTLS12
 	config.CipherSuites = []uint16{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}
 	runDynamicRecordSizingTest(t, config)
 }
 
 func TestDynamicRecordSizingWithTLSv13(t *testing.T) {
-	config := testConfigServer.Clone()
+	config := testConfigServer()
 	runDynamicRecordSizingTest(t, config)
 }
 
@@ -331,9 +591,9 @@ func TestRecordBadVersionTLS13(t *testing.T) {
 	defer server.Close()
 	defer client.Close()
 
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	clientConfig.MinVersion, clientConfig.MaxVersion = VersionTLS13, VersionTLS13
-	serverConfig := testConfigServer.Clone()
+	serverConfig := testConfigServer()
 	serverConfig.MinVersion, serverConfig.MaxVersion = VersionTLS13, VersionTLS13
 
 	go func() {
@@ -368,7 +628,7 @@ func TestKeyUpdateSpamPostHandshakeTLS13(t *testing.T) {
 	defer client.Close()
 
 	go func() {
-		c := Client(client, testConfigClient.Clone())
+		c := Client(client, testConfigClient())
 		if err := c.Handshake(); err != nil {
 			t.Error(err)
 			return
@@ -384,7 +644,7 @@ func TestKeyUpdateSpamPostHandshakeTLS13(t *testing.T) {
 			c.setWriteTrafficSecret(cs, QUICEncryptionLevelInitial, cs.nextTrafficSecret(c.out.trafficSecret))
 		}
 	}()
-	s := Server(server, testConfigServer.Clone())
+	s := Server(server, testConfigServer())
 	if err := s.Handshake(); err != nil {
 		t.Fatal(err)
 	}

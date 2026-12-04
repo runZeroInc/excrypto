@@ -39,20 +39,20 @@ func startOpenSSHAgent(t *testing.T) (client ExtendedAgent, socket string, clean
 	if err != nil {
 		t.Skip("could not find ssh-agent")
 	}
-	home := t.TempDir()
-	if runtime.GOOS == "darwin" {
-		home, err = os.MkdirTemp("/tmp", "agent")
-		if err != nil {
-			t.Fatalf("MkdirTemp: %v", err)
-		}
-		t.Cleanup(func() { os.RemoveAll(home) })
-	}
 
-	cmd := exec.Command(bin, "-s")
+	// Unix socket paths are limited to 104 bytes on darwin, so use a short
+	// directory instead of the default one under HOME.
+	dir, err := os.MkdirTemp("", "sshagent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+
+	cmd := exec.Command(bin, "-s", "-a", filepath.Join(dir, "agent.sock"))
 	cmd.Env = []string{
 		// ssh-agent creates ~/.ssh and ~/.ssh/agent;
 		// ensure a writeable home directory.
-		"HOME=" + home,
+		"HOME=" + t.TempDir(),
 	} // Do not let the user's environment influence ssh-agent behavior.
 	cmd.Stderr = new(bytes.Buffer)
 	out, err := cmd.Output()
@@ -97,7 +97,6 @@ func startOpenSSHAgent(t *testing.T) (client ExtendedAgent, socket string, clean
 			proc.Kill()
 		}
 		conn.Close()
-		os.RemoveAll(filepath.Dir(socket))
 	}
 }
 
@@ -266,18 +265,23 @@ func TestMalformedRequests(t *testing.T) {
 
 func TestAgent(t *testing.T) {
 	for _, keyType := range []string{"rsa", "ecdsa", "ed25519"} {
-		testOpenSSHAgent(t, testPrivateKeys[keyType], nil, 0)
+		if testPrivateKeys[keyType] != nil {
+			testOpenSSHAgent(t, testPrivateKeys[keyType], nil, 0)
+		}
 	}
 	for _, keyType := range []string{"rsa", "dsa", "ecdsa", "ed25519"} {
-		testKeyringAgent(t, testPrivateKeys[keyType], nil, 0)
+		if testPrivateKeys[keyType] != nil {
+			testKeyringAgent(t, testPrivateKeys[keyType], nil, 0)
+		}
 	}
 }
 
 func TestCert(t *testing.T) {
 	cert := &ssh.Certificate{
-		Key:         testPublicKeys["rsa"],
-		ValidBefore: ssh.CertTimeInfinity,
-		CertType:    ssh.UserCert,
+		Key:             testPublicKeys["rsa"],
+		ValidPrincipals: []string{"gopher1"},
+		ValidBefore:     ssh.CertTimeInfinity,
+		CertType:        ssh.UserCert,
 	}
 	cert.SignCert(rand.Reader, testSigners["ecdsa"])
 
@@ -472,13 +476,21 @@ func testLockAgent(agent Agent, t *testing.T, secondKeyType string) {
 	if err := agent.Add(AddedKey{PrivateKey: testPrivateKeys["rsa"], Comment: "comment 1"}); err != nil {
 		t.Errorf("Add: %v", err)
 	}
-	if err := agent.Add(AddedKey{PrivateKey: testPrivateKeys[secondKeyType], Comment: "comment " + secondKeyType}); err != nil {
-		t.Errorf("Add: %v", err)
+	if testPrivateKeys[secondKeyType] != nil {
+		if err := agent.Add(AddedKey{PrivateKey: testPrivateKeys[secondKeyType], Comment: "comment " + secondKeyType}); err != nil {
+			t.Errorf("Add: %v", err)
+		}
 	}
 	if keys, err := agent.List(); err != nil {
 		t.Errorf("List: %v", err)
-	} else if len(keys) != 2 {
-		t.Errorf("Want 2 keys, got %v", keys)
+	} else {
+		wantKeys := 1
+		if testPrivateKeys[secondKeyType] != nil {
+			wantKeys = 2
+		}
+		if len(keys) != wantKeys {
+			t.Errorf("Want %d keys, got %v", wantKeys, keys)
+		}
 	}
 
 	passphrase := []byte("secret")
@@ -518,25 +530,31 @@ func testLockAgent(agent Agent, t *testing.T, secondKeyType string) {
 
 	if keys, err := agent.List(); err != nil {
 		t.Errorf("List: %v", err)
-	} else if len(keys) != 1 {
-		t.Errorf("Want 1 keys, got %v", keys)
+	} else {
+		wantKeys := 0
+		if testPrivateKeys[secondKeyType] != nil {
+			wantKeys = 1
+		}
+		if len(keys) != wantKeys {
+			t.Errorf("Want %d keys, got %v", wantKeys, keys)
+		}
 	}
 }
 
 func testOpenSSHAgentLifetime(t *testing.T) {
 	agent, _, cleanup := startOpenSSHAgent(t)
 	defer cleanup()
-	testAgentLifetime(t, agent, []string{"rsa", "ecdsa"})
+	testAgentLifetime(t, agent)
 }
 
 func testKeyringAgentLifetime(t *testing.T) {
 	agent, cleanup := startKeyringAgent(t)
 	defer cleanup()
-	testAgentLifetime(t, agent, []string{"rsa", "dsa", "ecdsa"})
+	testAgentLifetime(t, agent)
 }
 
-func testAgentLifetime(t *testing.T, agent Agent, keyTypes []string) {
-	for _, keyType := range keyTypes {
+func testAgentLifetime(t *testing.T, agent Agent) {
+	for _, keyType := range []string{"rsa", "ecdsa", "ed25519"} {
 		// Add private keys to the agent.
 		err := agent.Add(AddedKey{
 			PrivateKey:   testPrivateKeys[keyType],
@@ -548,9 +566,10 @@ func testAgentLifetime(t *testing.T, agent Agent, keyTypes []string) {
 		}
 		// Add certs to the agent.
 		cert := &ssh.Certificate{
-			Key:         testPublicKeys[keyType],
-			ValidBefore: ssh.CertTimeInfinity,
-			CertType:    ssh.UserCert,
+			Key:             testPublicKeys[keyType],
+			ValidPrincipals: []string{"gopher1"},
+			ValidBefore:     ssh.CertTimeInfinity,
+			CertType:        ssh.UserCert,
 		}
 		cert.SignCert(rand.Reader, testSigners[keyType])
 		err = agent.Add(AddedKey{

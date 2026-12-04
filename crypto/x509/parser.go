@@ -8,38 +8,29 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/runZeroInc/excrypto/crypto/dsa"
+	"github.com/runZeroInc/excrypto/crypto/ecdh"
+	"github.com/runZeroInc/excrypto/crypto/ecdsa"
+	"github.com/runZeroInc/excrypto/crypto/ed25519"
+	"github.com/runZeroInc/excrypto/crypto/mldsa"
+	"github.com/runZeroInc/excrypto/crypto/mlkem"
+	"github.com/runZeroInc/excrypto/crypto/rsa"
+	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
+	"github.com/runZeroInc/excrypto/encoding/asn1"
+	"github.com/runZeroInc/excrypto/internal/godebug"
+	"math"
 	"math/big"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/runZeroInc/excrypto/crypto/dsa"
-	"github.com/runZeroInc/excrypto/crypto/ecdh"
-	"github.com/runZeroInc/excrypto/crypto/ecdsa"
-	"github.com/runZeroInc/excrypto/crypto/ed25519"
-	"github.com/runZeroInc/excrypto/crypto/internal/fips140only"
-	"github.com/runZeroInc/excrypto/crypto/mldsa"
-	"github.com/runZeroInc/excrypto/crypto/rsa"
-	"github.com/runZeroInc/excrypto/crypto/sha256"
-	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
-	"github.com/runZeroInc/excrypto/encoding/asn1"
-	"github.com/runZeroInc/excrypto/internal/godebug"
 	"github.com/runZeroInc/excrypto/x/crypto/cryptobyte"
 	cryptobyte_asn1 "github.com/runZeroInc/excrypto/x/crypto/cryptobyte/asn1"
 )
-
-// signatureUsesNonFIPSHash reports whether the given signature algorithm
-// uses a hash (MD5, SHA-1) that panics in FIPS 140-only mode.
-func signatureUsesNonFIPSHash(algo SignatureAlgorithm) bool {
-	switch algo {
-	case MD2WithRSA, MD5WithRSA, SHA1WithRSA, DSAWithSHA1, ECDSAWithSHA1:
-		return true
-	}
-	return false
-}
 
 // isPrintable reports whether the given b is in the ASN.1 PrintableString set.
 // This is a simplified version of encoding/asn1.isPrintable.
@@ -71,7 +62,21 @@ func isPrintable(b byte) bool {
 func parseASN1String(tag cryptobyte_asn1.Tag, value []byte) (string, error) {
 	switch tag {
 	case cryptobyte_asn1.T61String:
-		return string(value), nil
+		// T.61 is a defunct ITU 8-bit character encoding which preceded Unicode.
+		// T.61 uses a code page layout that _almost_ exactly maps to the code
+		// page layout of the ISO 8859-1 (Latin-1) character encoding, with the
+		// exception that a number of characters in Latin-1 are not present
+		// in T.61.
+		//
+		// Instead of mapping which characters are present in Latin-1 but not T.61,
+		// we just treat these strings as being encoded using Latin-1. This matches
+		// what most of the world does, including BoringSSL.
+		buf := make([]byte, 0, len(value))
+		for _, v := range value {
+			// All the 1-byte UTF-8 runes map 1-1 with Latin-1.
+			buf = utf8.AppendRune(buf, rune(v))
+		}
+		return string(buf), nil
 	case cryptobyte_asn1.PrintableString:
 		for _, b := range value {
 			if !isPrintable(b) {
@@ -85,6 +90,14 @@ func parseASN1String(tag cryptobyte_asn1.Tag, value []byte) (string, error) {
 		}
 		return string(value), nil
 	case cryptobyte_asn1.Tag(asn1.TagBMPString):
+		// BMPString uses the defunct UCS-2 16-bit character encoding, which
+		// covers the Basic Multilingual Plane (BMP). UTF-16 was an extension of
+		// UCS-2, containing all of the same code points, but also including
+		// multi-code point characters (by using surrogate code points). We can
+		// treat a UCS-2 encoded string as a UTF-16 encoded string, as long as
+		// we reject out the UTF-16 specific code points. This matches the
+		// BoringSSL behavior.
+
 		if len(value)%2 != 0 {
 			return "", errors.New("invalid BMPString")
 		}
@@ -96,7 +109,16 @@ func parseASN1String(tag cryptobyte_asn1.Tag, value []byte) (string, error) {
 
 		s := make([]uint16, 0, len(value)/2)
 		for len(value) > 0 {
-			s = append(s, uint16(value[0])<<8+uint16(value[1]))
+			point := uint16(value[0])<<8 + uint16(value[1])
+			// Reject UTF-16 code points that are permanently reserved
+			// noncharacters (0xfffe, 0xffff, and 0xfdd0-0xfdef) and surrogates
+			// (0xd800-0xdfff).
+			if point == 0xfffe || point == 0xffff ||
+				(point >= 0xfdd0 && point <= 0xfdef) ||
+				(point >= 0xd800 && point <= 0xdfff) {
+				return "", errors.New("invalid BMPString")
+			}
+			s = append(s, point)
 			value = value[2:]
 		}
 
@@ -182,41 +204,39 @@ func readASN1Any(der *cryptobyte.String) (any, error) {
 	}
 }
 
-// parseName parses a DER encoded Name as defined in RFC 5280. We may
-// want to export this function in the future for use in crypto/tls.
-func parseName(raw cryptobyte.String) (*pkix.RDNSequence, error) {
+// parseName parses a DER encoded Name as defined in RFC 5280 and
+// adds its attributes to name.
+func parseName(raw cryptobyte.String, name *pkix.Name) error {
 	if !raw.ReadASN1(&raw, cryptobyte_asn1.SEQUENCE) {
-		return nil, errors.New("x509: invalid RDNSequence")
+		return errors.New("x509: invalid RDNSequence")
 	}
 
-	var rdnSeq pkix.RDNSequence
 	for !raw.Empty() {
-		var rdnSet pkix.RelativeDistinguishedNameSET
 		var set cryptobyte.String
 		if !raw.ReadASN1(&set, cryptobyte_asn1.SET) {
-			return nil, errors.New("x509: invalid RDNSequence")
+			return errors.New("x509: invalid RDNSequence")
 		}
 		for !set.Empty() {
 			var atav cryptobyte.String
 			if !set.ReadASN1(&atav, cryptobyte_asn1.SEQUENCE) {
-				return nil, errors.New("x509: invalid RDNSequence: invalid attribute")
+				return errors.New("x509: invalid RDNSequence: invalid attribute")
 			}
 			var attr pkix.AttributeTypeAndValue
 			if !atav.ReadASN1ObjectIdentifier(&attr.Type) {
-				return nil, errors.New("x509: invalid RDNSequence: invalid attribute type")
+				return errors.New("x509: invalid RDNSequence: invalid attribute type")
 			}
 			var err error
 			attr.Value, err = readASN1Any(&atav)
 			if err != nil {
-				return nil, fmt.Errorf("x509: invalid RDNSequence: invalid attribute value: %s", err)
+				return fmt.Errorf("x509: invalid RDNSequence: invalid attribute value: %s", err)
 			}
-			rdnSet = append(rdnSet, attr)
+			// pkix.Name flattens multi-valued RDNs, so each attribute can be
+			// added on its own without building the whole RDNSequence.
+			name.FillFromRDNSequence(&pkix.RDNSequence{{attr}})
 		}
-
-		rdnSeq = append(rdnSeq, rdnSet)
 	}
 
-	return &rdnSeq, nil
+	return nil
 }
 
 func parseAI(der cryptobyte.String) (pkix.AlgorithmIdentifier, error) {
@@ -234,6 +254,9 @@ func parseAI(der cryptobyte.String) (pkix.AlgorithmIdentifier, error) {
 	}
 	ai.Parameters.Tag = int(tag)
 	ai.Parameters.FullBytes = params
+	if !der.Empty() {
+		return ai, errors.New("x509: trailing data after AlgorithmIdentifier parameters")
+	}
 	return ai, nil
 }
 
@@ -285,40 +308,44 @@ func parseExtension(der cryptobyte.String) (pkix.Extension, error) {
 	return ext, nil
 }
 
-func parsePublicKey(keyData *publicKeyInfo) (any, error) {
+func parsePublicKey(keyData *publicKeyInfo, permissive ...bool) (any, error) {
 	oid := keyData.Algorithm.Algorithm
 	params := keyData.Algorithm.Parameters
-	der := cryptobyte.String(keyData.PublicKey.RightAlign())
+	data := keyData.PublicKey.RightAlign()
+	allowMissingRSAParams := len(permissive) != 0 && permissive[0]
 	switch {
 	case oid.Equal(oidPublicKeyRSA):
-		// zcrypto
-		/*
-			// RSA public keys must have a NULL in the parameters.
-			// See RFC 3279, Section 2.3.1.
-			if !bytes.Equal(params.FullBytes, asn1.NullBytes) {
-				return nil, errors.New("x509: RSA key missing NULL parameters")
-			}
-		*/
+		// RSA public keys must have a NULL in the parameters.
+		// See RFC 3279, Section 2.3.1.
+		if !allowMissingRSAParams && !bytes.Equal(params.FullBytes, asn1.NullBytes) {
+			return nil, errors.New("x509: RSA key missing NULL parameters")
+		}
 
-		p := &pkcs1PublicKey{N: new(big.Int), E: new(big.Int)}
-		if !der.ReadASN1(&der, cryptobyte_asn1.SEQUENCE) {
+		der := cryptobyte.String(data)
+		p := &pkcs1PublicKey{N: new(big.Int)}
+		var seq cryptobyte.String
+		if !der.ReadASN1(&seq, cryptobyte_asn1.SEQUENCE) {
 			return nil, errors.New("x509: invalid RSA public key")
 		}
-		if !der.ReadASN1Integer(p.N) {
+		if !der.Empty() {
+			return nil, errors.New("x509: trailing data after RSA public key")
+		}
+		if !seq.ReadASN1Integer(p.N) {
 			return nil, errors.New("x509: invalid RSA modulus")
 		}
-		if !der.ReadASN1Integer(p.E) {
+		p.E = new(big.Int)
+		if !seq.ReadASN1Integer(p.E) {
 			return nil, errors.New("x509: invalid RSA public exponent")
 		}
+		if !seq.Empty() {
+			return nil, errors.New("x509: trailing data after RSA public exponent")
+		}
 
-		// zcrypto
-		if !asn1.AllowPermissiveParsing {
-			if p.N.Sign() <= 0 {
-				return nil, errors.New("x509: RSA modulus is not a positive number")
-			}
-			if p.E.Sign() <= 0 {
-				return nil, errors.New("x509: RSA public exponent is not a positive number")
-			}
+		if p.N.Sign() <= 0 {
+			return nil, errors.New("x509: RSA modulus is not a positive number")
+		}
+		if p.E.Sign() <= 0 {
+			return nil, errors.New("x509: RSA public exponent is not a positive number")
 		}
 
 		pub := &rsa.PublicKey{
@@ -332,21 +359,24 @@ func parsePublicKey(keyData *publicKeyInfo) (any, error) {
 		if !paramsDer.ReadASN1ObjectIdentifier(namedCurveOID) {
 			return nil, errors.New("x509: invalid ECDSA parameters")
 		}
+		if !paramsDer.Empty() {
+			return nil, errors.New("x509: trailing data after ECDSA parameters")
+		}
 		namedCurve := namedCurveFromOID(*namedCurveOID)
 		if namedCurve == nil {
 			return nil, errors.New("x509: unsupported elliptic curve")
 		}
-		return ecdsa.ParseUncompressedPublicKey(namedCurve, der)
+		return ecdsa.ParseUncompressedPublicKey(namedCurve, data)
 	case oid.Equal(oidPublicKeyEd25519):
 		// RFC 8410, Section 3
 		// > For all of the OIDs, the parameters MUST be absent.
 		if len(params.FullBytes) != 0 {
 			return nil, errors.New("x509: Ed25519 key encoded with illegal parameters")
 		}
-		if len(der) != ed25519.PublicKeySize {
+		if len(data) != ed25519.PublicKeySize {
 			return nil, errors.New("x509: wrong Ed25519 public key size")
 		}
-		return ed25519.PublicKey(der), nil
+		return ed25519.PublicKey(data), nil
 	case oid.Equal(oidPublicKeyMLDSA44), oid.Equal(oidPublicKeyMLDSA65), oid.Equal(oidPublicKeyMLDSA87):
 		if len(params.FullBytes) != 0 {
 			return nil, errors.New("x509: ML-DSA key encoded with illegal parameters")
@@ -355,15 +385,29 @@ func parsePublicKey(keyData *publicKeyInfo) (any, error) {
 		if !ok {
 			return nil, errors.New("x509: unsupported ML-DSA parameters")
 		}
-		return mldsa.NewPublicKey(params, der)
+		return mldsa.NewPublicKey(params, data)
 	case oid.Equal(oidPublicKeyX25519):
 		// RFC 8410, Section 3
 		// > For all of the OIDs, the parameters MUST be absent.
 		if len(params.FullBytes) != 0 {
 			return nil, errors.New("x509: X25519 key encoded with illegal parameters")
 		}
-		return ecdh.X25519().NewPublicKey(der)
+		return ecdh.X25519().NewPublicKey(data)
+	case oid.Equal(oidPublicKeyMLKEM768):
+		// RFC 9935, Section 3
+		// > The parameters field of the AlgorithmIdentifier for the ML-KEM
+		// > public key MUST be absent.
+		if len(params.FullBytes) != 0 {
+			return nil, errors.New("x509: ML-KEM-768 key encoded with illegal parameters")
+		}
+		return mlkem.NewEncapsulationKey768(data)
+	case oid.Equal(oidPublicKeyMLKEM1024):
+		if len(params.FullBytes) != 0 {
+			return nil, errors.New("x509: ML-KEM-1024 key encoded with illegal parameters")
+		}
+		return mlkem.NewEncapsulationKey1024(data)
 	case oid.Equal(oidPublicKeyDSA):
+		der := cryptobyte.String(data)
 		y := new(big.Int)
 		if !der.ReadASN1Integer(y) {
 			return nil, errors.New("x509: invalid DSA public key")
@@ -398,6 +442,9 @@ func parseKeyUsageExtension(der cryptobyte.String) (KeyUsage, error) {
 	if !der.ReadASN1BitString(&usageBits) {
 		return 0, errors.New("x509: invalid key usage")
 	}
+	if !der.Empty() {
+		return 0, errors.New("x509: trailing data after key usage")
+	}
 
 	var usage int
 	for i := 0; i < 9; i++ {
@@ -410,33 +457,43 @@ func parseKeyUsageExtension(der cryptobyte.String) (KeyUsage, error) {
 
 func parseBasicConstraintsExtension(der cryptobyte.String) (bool, int, error) {
 	var isCA bool
-	if !der.ReadASN1(&der, cryptobyte_asn1.SEQUENCE) {
+	var seq cryptobyte.String
+	if !der.ReadASN1(&seq, cryptobyte_asn1.SEQUENCE) {
 		return false, 0, errors.New("x509: invalid basic constraints")
 	}
-	if der.PeekASN1Tag(cryptobyte_asn1.BOOLEAN) {
-		if !der.ReadASN1Boolean(&isCA) {
-			return false, 0, errors.New("x509: invalid basic constraints")
-		}
+	if !der.Empty() {
+		return false, 0, errors.New("x509: trailing data after basic constraints")
 	}
-	maxPathLen := -1
-	if der.PeekASN1Tag(cryptobyte_asn1.INTEGER) {
-		if !der.ReadASN1Integer(&maxPathLen) {
+	if seq.PeekASN1Tag(cryptobyte_asn1.BOOLEAN) {
+		if !seq.ReadASN1Boolean(&isCA) {
 			return false, 0, errors.New("x509: invalid basic constraints")
 		}
 	}
 
-	// TODO: map out.MaxPathLen to 0 if it has the -1 default value? (Issue 19285)
+	maxPathLen := -1
+	if seq.PeekASN1Tag(cryptobyte_asn1.INTEGER) {
+		var mpl uint
+		if !seq.ReadASN1Integer(&mpl) || mpl > math.MaxInt {
+			return false, 0, errors.New("x509: invalid basic constraints")
+		}
+		maxPathLen = int(mpl)
+	}
+
 	return isCA, maxPathLen, nil
 }
 
 func forEachSAN(der cryptobyte.String, callback func(tag int, data []byte) error) error {
-	if !der.ReadASN1(&der, cryptobyte_asn1.SEQUENCE) {
+	var seq cryptobyte.String
+	if !der.ReadASN1(&seq, cryptobyte_asn1.SEQUENCE) {
 		return errors.New("x509: invalid subject alternative names")
 	}
-	for !der.Empty() {
+	if !der.Empty() {
+		return errors.New("x509: trailing data after subject alternative names")
+	}
+	for !seq.Empty() {
 		var san cryptobyte.String
 		var tag cryptobyte_asn1.Tag
-		if !der.ReadAnyASN1(&san, &tag) {
+		if !seq.ReadAnyASN1(&san, &tag) {
 			return errors.New("x509: invalid subject alternative name")
 		}
 		if err := callback(int(tag^0x80), san); err != nil {
@@ -447,23 +504,43 @@ func forEachSAN(der cryptobyte.String, callback func(tag int, data []byte) error
 	return nil
 }
 
-func parseSANExtension(der cryptobyte.String) (dnsNames, emailAddresses []string, ipAddresses []net.IP, uris []string, err error) {
+func parseSANExtension(der cryptobyte.String) (dnsNames, emailAddresses []string, ipAddresses []net.IP, uris []*url.URL, err error) {
 	err = forEachSAN(der, func(tag int, data []byte) error {
 		switch tag {
 		case nameTypeEmail:
 			email := string(data)
+			if len(email) == 0 {
+				return nil
+			}
 			if err := isIA5String(email); err != nil {
 				return errors.New("x509: SAN rfc822Name is malformed")
 			}
 			emailAddresses = append(emailAddresses, email)
 		case nameTypeDNS:
 			name := string(data)
+			if len(name) == 0 {
+				return nil
+			}
 			if err := isIA5String(name); err != nil {
 				return errors.New("x509: SAN dNSName is malformed")
 			}
 			dnsNames = append(dnsNames, string(name))
 		case nameTypeURI:
-			uris = append(uris, string(data))
+			uriStr := string(data)
+			if len(uriStr) == 0 {
+				return nil
+			}
+			if err := isIA5String(uriStr); err != nil {
+				return errors.New("x509: SAN uniformResourceIdentifier is malformed")
+			}
+			uri, err := url.Parse(uriStr)
+			if err != nil {
+				return fmt.Errorf("x509: cannot parse URI %q: %s", uriStr, err)
+			}
+			if len(uri.Host) > 0 && !domainNameValid(uri.Host, false) {
+				return fmt.Errorf("x509: cannot parse URI %q: invalid domain", uriStr)
+			}
+			uris = append(uris, uri)
 		case nameTypeIP:
 			switch len(data) {
 			case net.IPv6len:
@@ -507,12 +584,16 @@ func parseAuthorityKeyIdentifier(e pkix.Extension) ([]byte, error) {
 func parseExtKeyUsageExtension(der cryptobyte.String) ([]ExtKeyUsage, []asn1.ObjectIdentifier, error) {
 	var extKeyUsages []ExtKeyUsage
 	var unknownUsages []asn1.ObjectIdentifier
-	if !der.ReadASN1(&der, cryptobyte_asn1.SEQUENCE) {
+	var seq cryptobyte.String
+	if !der.ReadASN1(&seq, cryptobyte_asn1.SEQUENCE) {
 		return nil, nil, errors.New("x509: invalid extended key usages")
 	}
-	for !der.Empty() {
+	if !der.Empty() {
+		return nil, nil, errors.New("x509: trailing data after extended key usages")
+	}
+	for !seq.Empty() {
 		var eku asn1.ObjectIdentifier
-		if !der.ReadASN1ObjectIdentifier(&eku) {
+		if !seq.ReadASN1ObjectIdentifier(&eku) {
 			return nil, nil, errors.New("x509: invalid extended key usages")
 		}
 		if extKeyUsage, ok := extKeyUsageFromOID(eku); ok {
@@ -524,98 +605,33 @@ func parseExtKeyUsageExtension(der cryptobyte.String) ([]ExtKeyUsage, []asn1.Obj
 	return extKeyUsages, unknownUsages, nil
 }
 
-func parseCertificatePoliciesExtension(out *Certificate, der cryptobyte.String) error {
-	var err error
-	// RFC 5280 4.2.1.4: Certificate Policies
-	var policies []policyInformation
-	if _, err = asn1.Unmarshal(der, &policies); err != nil {
-		return err
+func parseCertificatePoliciesExtension(der cryptobyte.String) ([]OID, error) {
+	var oids []OID
+	seenOIDs := map[string]bool{}
+	var seq cryptobyte.String
+	if !der.ReadASN1(&seq, cryptobyte_asn1.SEQUENCE) {
+		return nil, errors.New("x509: invalid certificate policies")
 	}
-
-	out.PolicyIdentifiers = make([]asn1.ObjectIdentifier, len(policies))
-	out.QualifierId = make([][]asn1.ObjectIdentifier, len(policies))
-	out.ExplicitTexts = make([][]asn1.RawValue, len(policies))
-	out.NoticeRefOrgnization = make([][]asn1.RawValue, len(policies))
-	out.NoticeRefNumbers = make([][]NoticeNumber, len(policies))
-	out.ParsedExplicitTexts = make([][]string, len(policies))
-	out.ParsedNoticeRefOrganization = make([][]string, len(policies))
-	out.CPSuri = make([][]string, len(policies))
-	out.UserNotices = make([][]UserNotice, len(policies))
-
-	for i, policy := range policies {
-
-		// TODO: Avoid double marshal by adding a conversion function
-		if oidVal, err := ParseOID(policy.Policy.String()); err == nil {
-			out.Policies = append(out.Policies, oidVal)
-		}
-
-		out.PolicyIdentifiers[i] = policy.Policy
-		// parse optional Qualifier for zlint
-		for _, qualifier := range policy.Qualifiers {
-			out.QualifierId[i] = append(out.QualifierId[i], qualifier.PolicyQualifierId)
-			userNoticeOID := asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 2, 2}
-			cpsURIOID := asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 2, 1}
-
-			if qualifier.PolicyQualifierId.Equal(userNoticeOID) {
-				var un userNotice
-				_, err := asn1.Unmarshal(qualifier.Qualifier.FullBytes, &un)
-				if err != nil && !asn1.AllowPermissiveParsing {
-					return err
-				}
-				if err == nil {
-					groupUserNotice := UserNotice{}
-					if len(un.ExplicitText.Bytes) != 0 {
-						out.ExplicitTexts[i] = append(out.ExplicitTexts[i], un.ExplicitText)
-						parsed := string(un.ExplicitText.Bytes)
-						out.ParsedExplicitTexts[i] = append(out.ParsedExplicitTexts[i], parsed)
-
-						groupUserNotice.ExplicitText = &parsed
-					}
-
-					if un.NoticeRef.Organization.Bytes != nil || un.NoticeRef.NoticeNumbers != nil {
-						out.NoticeRefOrgnization[i] = append(out.NoticeRefOrgnization[i], un.NoticeRef.Organization)
-						out.NoticeRefNumbers[i] = append(out.NoticeRefNumbers[i], un.NoticeRef.NoticeNumbers)
-						out.ParsedNoticeRefOrganization[i] = append(out.ParsedNoticeRefOrganization[i], string(un.NoticeRef.Organization.Bytes))
-
-						groupUserNotice.NoticeReference = &NoticeReference{
-							Organization:  string(un.NoticeRef.Organization.Bytes),
-							NoticeNumbers: un.NoticeRef.NoticeNumbers,
-						}
-					}
-
-					out.UserNotices[i] = append(out.UserNotices[i], groupUserNotice)
-				}
-			}
-			if qualifier.PolicyQualifierId.Equal(cpsURIOID) {
-				var cpsURIRaw asn1.RawValue
-				_, err = asn1.Unmarshal(qualifier.Qualifier.FullBytes, &cpsURIRaw)
-				if err != nil && !asn1.AllowPermissiveParsing {
-					return err
-				}
-				if err == nil {
-					out.CPSuri[i] = append(out.CPSuri[i], string(cpsURIRaw.Bytes))
-				}
-			}
-		}
+	if !der.Empty() {
+		return nil, errors.New("x509: trailing data after certificate policies")
 	}
-	if out.SelfSigned {
-		out.ValidationLevel = UnknownValidationLevel
-	} else {
-		// See http://unmitigatedrisk.com/?p=203
-		validationLevel := getMaxCertValidationLevel(out.PolicyIdentifiers)
-		if validationLevel == UnknownValidationLevel {
-			if (len(out.Subject.Organization) > 0 && out.Subject.Organization[0] == out.Subject.CommonName) || (len(out.Subject.OrganizationalUnit) > 0 && strings.Contains(out.Subject.OrganizationalUnit[0], "Domain Control Validated")) {
-				if len(out.Subject.Locality) == 0 && len(out.Subject.Province) == 0 && len(out.Subject.PostalCode) == 0 {
-					validationLevel = DV
-				}
-			} else if len(out.Subject.Organization) > 0 && out.Subject.Organization[0] == "Persona Not Validated" && strings.Contains(out.Issuer.CommonName, "StartCom") {
-				validationLevel = DV
-			}
+	for !seq.Empty() {
+		var cp cryptobyte.String
+		var OIDBytes cryptobyte.String
+		if !seq.ReadASN1(&cp, cryptobyte_asn1.SEQUENCE) || !cp.ReadASN1(&OIDBytes, cryptobyte_asn1.OBJECT_IDENTIFIER) {
+			return nil, errors.New("x509: invalid certificate policies")
 		}
-		out.ValidationLevel = validationLevel
+		if seenOIDs[string(OIDBytes)] {
+			return nil, errors.New("x509: invalid certificate policies")
+		}
+		seenOIDs[string(OIDBytes)] = true
+		oid, ok := newOIDFromDER(OIDBytes)
+		if !ok {
+			return nil, errors.New("x509: invalid certificate policies")
+		}
+		oids = append(oids, oid)
 	}
-
-	return nil
+	return oids, nil
 }
 
 // isValidIPMask reports whether mask consists of zero or more 1 bits, followed by zero bits.
@@ -670,66 +686,46 @@ func parseNameConstraintsExtension(out *Certificate, e pkix.Extension) (unhandle
 		return false, errors.New("x509: invalid NameConstraints extension")
 	}
 
-	if !havePermitted && !haveExcluded || len(permitted) == 0 && len(excluded) == 0 {
+	if !havePermitted && !haveExcluded {
 		// From RFC 5280, Section 4.2.1.10:
 		//   “either the permittedSubtrees field
 		//   or the excludedSubtrees MUST be
 		//   present”
 		return false, errors.New("x509: empty name constraints extension")
 	}
+	if (havePermitted && permitted.Empty()) ||
+		(haveExcluded && excluded.Empty()) {
+		// GeneralSubtrees has a SIZE constraint of 1..MAX.
+		return false, errors.New("x509: empty name constraints subtree sequence")
+	}
 
-	getValues := func(subtrees cryptobyte.String) (
-		dnsNames []string,
-		ips []*net.IPNet, emails,
-		uriDomains []string,
-		x400Addrs []string,
-		dirNames []pkix.Name,
-		partyNames []pkix.EDIPartyName,
-		permitOids []asn1.ObjectIdentifier,
-		err error,
-	) {
+	getValues := func(subtrees cryptobyte.String) (dnsNames []string, ips []*net.IPNet, emails, uriDomains []string, err error) {
 		for !subtrees.Empty() {
 			var seq, value cryptobyte.String
 			var tag cryptobyte_asn1.Tag
 			if !subtrees.ReadASN1(&seq, cryptobyte_asn1.SEQUENCE) ||
 				!seq.ReadAnyASN1(&value, &tag) {
-
-				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("x509: invalid NameConstraints extension")
+				return nil, nil, nil, nil, fmt.Errorf("x509: invalid NameConstraints extension")
 			}
 
 			var (
-				dnsTag       = cryptobyte_asn1.Tag(2).ContextSpecific()
-				emailTag     = cryptobyte_asn1.Tag(1).ContextSpecific()
-				ipTag        = cryptobyte_asn1.Tag(7).ContextSpecific()
-				uriTag       = cryptobyte_asn1.Tag(6).ContextSpecific()
-				x400Tag      = cryptobyte_asn1.Tag(3).ContextSpecific()
-				dirNameTag   = cryptobyte_asn1.Tag(4).ContextSpecific().Constructed()
-				partyNameTag = cryptobyte_asn1.Tag(5).ContextSpecific()
-				permitOidTag = cryptobyte_asn1.Tag(8).ContextSpecific()
+				dnsTag   = cryptobyte_asn1.Tag(2).ContextSpecific()
+				emailTag = cryptobyte_asn1.Tag(1).ContextSpecific()
+				ipTag    = cryptobyte_asn1.Tag(7).ContextSpecific()
+				uriTag   = cryptobyte_asn1.Tag(6).ContextSpecific()
 			)
 
 			switch tag {
 			case dnsTag:
 				domain := string(value)
-				if err = isIA5String(domain); err != nil {
-					// TODO: zcrypto allow skipping over invalid names
-					err = fmt.Errorf("x509: invalid constraint value: %v", err)
-					return
+				if err := isIA5String(domain); err != nil {
+					return nil, nil, nil, nil, errors.New("x509: invalid constraint value: " + err.Error())
 				}
 
-				trimmedDomain := domain
-				if len(trimmedDomain) > 0 && trimmedDomain[0] == '.' {
-					// constraints can have a leading
-					// period to exclude the domain
-					// itself, but that's not valid in a
-					// normal domain name.
-					trimmedDomain = trimmedDomain[1:]
+				if !domainNameValid(domain, true) {
+					return nil, nil, nil, nil, fmt.Errorf("x509: failed to parse dnsName constraint %q", domain)
 				}
-				if _, ok := domainToReverseLabels(trimmedDomain); !ok {
-					err = fmt.Errorf("x509: failed to parse dnsName constraint %q", domain)
-					return
-				}
-				dnsNames = append(dnsNames, trimmedDomain)
+				dnsNames = append(dnsNames, domain)
 
 			case ipTag:
 				l := len(value)
@@ -745,15 +741,15 @@ func parseNameConstraintsExtension(out *Certificate, e pkix.Extension) (unhandle
 					mask = value[16:]
 
 				default:
-					return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("x509: IP constraint contained value of length %d", l)
+					return nil, nil, nil, nil, fmt.Errorf("x509: IP constraint contained value of length %d", l)
 				}
 
 				if !isValidIPMask(mask) {
-					return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("x509: IP constraint contained invalid mask %x", mask)
+					return nil, nil, nil, nil, fmt.Errorf("x509: IP constraint contained invalid mask %x", mask)
 				}
 
 				if len(ip) == net.IPv6len && net.IP(ip).To4() != nil {
-					return nil, nil, nil, nil, nil, nil, nil, nil, errors.New("x509: IP constraint contained IPv4-mapped IPv6 address")
+					return nil, nil, nil, nil, errors.New("x509: IP constraint contained IPv4-mapped IPv6 address")
 				}
 
 				ips = append(ips, &net.IPNet{IP: net.IP(ip), Mask: net.IPMask(mask)})
@@ -761,18 +757,18 @@ func parseNameConstraintsExtension(out *Certificate, e pkix.Extension) (unhandle
 			case emailTag:
 				constraint := string(value)
 				if err := isIA5String(constraint); err != nil {
-					return nil, nil, nil, nil, nil, nil, nil, nil, errors.New("x509: invalid constraint value: " + err.Error())
+					return nil, nil, nil, nil, errors.New("x509: invalid constraint value: " + err.Error())
 				}
 
 				// If the constraint contains an @ then
 				// it specifies an exact mailbox name.
 				if strings.Contains(constraint, "@") {
 					if _, ok := parseRFC2821Mailbox(constraint); !ok {
-						return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("x509: failed to parse rfc822Name constraint %q", constraint)
+						return nil, nil, nil, nil, fmt.Errorf("x509: failed to parse rfc822Name constraint %q", constraint)
 					}
 				} else {
 					if !domainNameValid(constraint, true) {
-						return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("x509: failed to parse rfc822Name constraint %q", constraint)
+						return nil, nil, nil, nil, fmt.Errorf("x509: failed to parse rfc822Name constraint %q", constraint)
 					}
 				}
 				emails = append(emails, constraint)
@@ -780,87 +776,30 @@ func parseNameConstraintsExtension(out *Certificate, e pkix.Extension) (unhandle
 			case uriTag:
 				domain := string(value)
 				if err := isIA5String(domain); err != nil {
-					return nil, nil, nil, nil, nil, nil, nil, nil, errors.New("x509: invalid constraint value: " + err.Error())
+					return nil, nil, nil, nil, errors.New("x509: invalid constraint value: " + err.Error())
 				}
 
 				if net.ParseIP(domain) != nil {
-					return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("x509: failed to parse URI constraint %q: cannot be IP address", domain)
+					return nil, nil, nil, nil, fmt.Errorf("x509: failed to parse URI constraint %q: cannot be IP address", domain)
 				}
 
 				if !domainNameValid(domain, true) {
-					return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("x509: failed to parse URI constraint %q", domain)
+					return nil, nil, nil, nil, fmt.Errorf("x509: failed to parse URI constraint %q", domain)
 				}
 				uriDomains = append(uriDomains, domain)
-
-			case x400Tag:
-				x400Addrs = append(x400Addrs, string(value))
-
-			case dirNameTag:
-				var rdn pkix.RDNSequence
-				_, perr := asn1.Unmarshal(value, &rdn)
-				if perr != nil {
-					if asn1.AllowPermissiveParsing {
-						continue
-					}
-					err = perr
-					return
-				}
-				var dir pkix.Name
-				dir.FillFromRDNSequence(&rdn)
-				dirNames = append(dirNames, dir)
-
-			case partyNameTag:
-				var ediName pkix.EDIPartyName
-				_, perr := asn1.UnmarshalWithParams(value, &ediName, "tag:5")
-				if perr != nil {
-					if asn1.AllowPermissiveParsing {
-						continue
-					}
-					err = perr
-					return
-				}
-				partyNames = append(partyNames, ediName)
-
-			case permitOidTag:
-				wrapped := make([]byte, 0, len(value)+2)
-				wrapped = append(wrapped, 0x06)
-				if len(value) >= 0x80 {
-					perr := errors.New("x509: registeredID OID too long")
-					if asn1.AllowPermissiveParsing {
-						continue
-					}
-					err = perr
-					return
-				}
-				wrapped = append(wrapped, byte(len(value)))
-				wrapped = append(wrapped, value...)
-				var id asn1.ObjectIdentifier
-				_, perr := asn1.Unmarshal(wrapped, &id)
-				if perr != nil {
-					if asn1.AllowPermissiveParsing {
-						continue
-					}
-					err = perr
-					return
-				}
-				permitOids = append(permitOids, id)
 
 			default:
 				unhandled = true
 			}
 		}
 
-		return dnsNames, ips, emails, uriDomains, x400Addrs, dirNames, partyNames, permitOids, nil
+		return dnsNames, ips, emails, uriDomains, nil
 	}
 
-	if out.PermittedDNSDomains, out.PermittedIPRanges, out.PermittedEmailAddresses,
-		out.PermittedURIDomains, out.PermittedX400Addresses, out.PermittedDirectoryNames,
-		out.PermittedEdiPartyNames, out.PermittedRegisteredIDs, err = getValues(permitted); err != nil {
+	if out.PermittedDNSDomains, out.PermittedIPRanges, out.PermittedEmailAddresses, out.PermittedURIDomains, err = getValues(permitted); err != nil {
 		return false, err
 	}
-	if out.ExcludedDNSDomains, out.ExcludedIPRanges, out.ExcludedEmailAddresses,
-		out.ExcludedURIDomains, out.ExcludedX400Addresses, out.ExcludedDirectoryNames,
-		out.ExcludedEdiPartyNames, out.ExcludedRegisteredIDs, err = getValues(excluded); err != nil {
+	if out.ExcludedDNSDomains, out.ExcludedIPRanges, out.ExcludedEmailAddresses, out.ExcludedURIDomains, err = getValues(excluded); err != nil {
 		return false, err
 	}
 	out.PermittedDNSDomainsCritical = e.Critical
@@ -870,78 +809,38 @@ func parseNameConstraintsExtension(out *Certificate, e pkix.Extension) (unhandle
 
 func processExtensions(out *Certificate) error {
 	var err error
-	for extIdx, e := range out.Extensions {
-		oidStr := e.Id.String()
+	for _, e := range out.Extensions {
 		unhandled := false
-
-		// zcrypto
-		// TODO: Handle additional permissive parsing (skip most returns on error)
 
 		if len(e.Id) == 4 && e.Id[0] == 2 && e.Id[1] == 5 && e.Id[2] == 29 {
 			switch e.Id[3] {
 			case 15:
 				out.KeyUsage, err = parseKeyUsageExtension(e.Value)
 				if err != nil {
-					if !asn1.AllowPermissiveParsing {
-						return err
-					} else {
-						out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-					}
+					return err
 				}
 			case 19:
 				out.IsCA, out.MaxPathLen, err = parseBasicConstraintsExtension(e.Value)
 				if err != nil {
-					if !asn1.AllowPermissiveParsing {
-						return err
-					} else {
-						out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-					}
+					return err
 				}
 				out.BasicConstraintsValid = true
 				out.MaxPathLenZero = out.MaxPathLen == 0
 			case 17:
-				// zcrypto
-				out.OtherNames, out.DNSNames, out.EmailAddresses,
-					out.URIs, out.DirectoryNames, out.EDIPartyNames,
-					out.IPAddresses, out.RegisteredIDs, out.FailedToParseNames, err = parseGeneralNames(e.Value)
-
-				// TODO: verify that parseGeneralNames handles the same cases as parseSANExtension
-				// out.DNSNames, out.EmailAddresses, out.IPAddresses, out.URIs, err = parseSANExtension(e.Value)
+				out.DNSNames, out.EmailAddresses, out.IPAddresses, out.URIs, err = parseSANExtension(e.Value)
 				if err != nil {
-					if !asn1.AllowPermissiveParsing {
-						return err
-					} else {
-						out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-					}
+					return err
 				}
 
 				if len(out.DNSNames) == 0 && len(out.EmailAddresses) == 0 && len(out.IPAddresses) == 0 && len(out.URIs) == 0 {
 					// If we didn't parse anything then we do the critical check, below.
 					unhandled = true
 				}
-			case 18:
-				out.IANOtherNames, out.IANDNSNames, out.IANEmailAddresses,
-					out.IANURIs, out.IANDirectoryNames, out.IANEDIPartyNames,
-					out.IANIPAddresses, out.IANRegisteredIDs, out.FailedToParseNames, err = parseGeneralNames(e.Value)
-				if err != nil {
-					if !asn1.AllowPermissiveParsing {
-						return err
-					} else {
-						out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-					}
-				}
 
-				if len(out.IANDNSNames) > 0 || len(out.IANEmailAddresses) > 0 || len(out.IANIPAddresses) > 0 {
-					continue
-				}
 			case 30:
 				unhandled, err = parseNameConstraintsExtension(out, e)
 				if err != nil {
-					if !asn1.AllowPermissiveParsing {
-						return err
-					} else {
-						out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-					}
+					return err
 				}
 
 			case 31:
@@ -992,23 +891,43 @@ func processExtensions(out *Certificate) error {
 			case 35:
 				out.AuthorityKeyId, err = parseAuthorityKeyIdentifier(e)
 				if err != nil {
-					if !asn1.AllowPermissiveParsing {
-						return err
-					} else {
-						out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
+					return err
+				}
+			case 36:
+				val := cryptobyte.String(e.Value)
+				if !val.ReadASN1(&val, cryptobyte_asn1.SEQUENCE) {
+					return errors.New("x509: invalid policy constraints extension")
+				}
+				if val.PeekASN1Tag(cryptobyte_asn1.Tag(0).ContextSpecific()) {
+					var v int64
+					if !val.ReadASN1Int64WithTag(&v, cryptobyte_asn1.Tag(0).ContextSpecific()) {
+						return errors.New("x509: invalid policy constraints extension")
 					}
+					out.RequireExplicitPolicy = int(v)
+					// Check for overflow.
+					if int64(out.RequireExplicitPolicy) != v {
+						return errors.New("x509: policy constraints requireExplicitPolicy field overflows int")
+					}
+					out.RequireExplicitPolicyZero = out.RequireExplicitPolicy == 0
+				}
+				if val.PeekASN1Tag(cryptobyte_asn1.Tag(1).ContextSpecific()) {
+					var v int64
+					if !val.ReadASN1Int64WithTag(&v, cryptobyte_asn1.Tag(1).ContextSpecific()) {
+						return errors.New("x509: invalid policy constraints extension")
+					}
+					out.InhibitPolicyMapping = int(v)
+					// Check for overflow.
+					if int64(out.InhibitPolicyMapping) != v {
+						return errors.New("x509: policy constraints inhibitPolicyMapping field overflows int")
+					}
+					out.InhibitPolicyMappingZero = out.InhibitPolicyMapping == 0
 				}
 			case 37:
 				out.ExtKeyUsage, out.UnknownExtKeyUsage, err = parseExtKeyUsageExtension(e.Value)
 				if err != nil {
-					if !asn1.AllowPermissiveParsing {
-						return err
-					} else {
-						out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-					}
+					return err
 				}
-			case 14:
-				// RFC 5280, 4.2.1.2
+			case 14: // RFC 5280, 4.2.1.2
 				if e.Critical {
 					// Conforming CAs MUST mark this extension as non-critical
 					return errors.New("x509: subject key identifier incorrectly marked critical")
@@ -1020,14 +939,37 @@ func processExtensions(out *Certificate) error {
 				}
 				out.SubjectKeyId = skid
 			case 32:
-				err = parseCertificatePoliciesExtension(out, e.Value)
+				out.Policies, err = parseCertificatePoliciesExtension(e.Value)
 				if err != nil {
-					if !asn1.AllowPermissiveParsing {
-						return err
-					} else {
-						out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
+					return err
+				}
+				out.PolicyIdentifiers = make([]asn1.ObjectIdentifier, 0, len(out.Policies))
+				for _, oid := range out.Policies {
+					if oid, ok := oid.toASN1OID(); ok {
+						out.PolicyIdentifiers = append(out.PolicyIdentifiers, oid)
 					}
 				}
+			case 33:
+				val := cryptobyte.String(e.Value)
+				if !val.ReadASN1(&val, cryptobyte_asn1.SEQUENCE) {
+					return errors.New("x509: invalid policy mappings extension")
+				}
+				for !val.Empty() {
+					var s cryptobyte.String
+					var issuer, subject cryptobyte.String
+					if !val.ReadASN1(&s, cryptobyte_asn1.SEQUENCE) ||
+						!s.ReadASN1(&issuer, cryptobyte_asn1.OBJECT_IDENTIFIER) ||
+						!s.ReadASN1(&subject, cryptobyte_asn1.OBJECT_IDENTIFIER) {
+						return errors.New("x509: invalid policy mappings extension")
+					}
+					out.PolicyMappings = append(out.PolicyMappings, PolicyMapping{OID{issuer}, OID{subject}})
+				}
+			case 54:
+				val := cryptobyte.String(e.Value)
+				if !val.ReadASN1Integer(&out.InhibitAnyPolicy) {
+					return errors.New("x509: invalid inhibit any policy extension")
+				}
+				out.InhibitAnyPolicyZero = out.InhibitAnyPolicy == 0
 			default:
 				// Unknown extensions are recorded if critical.
 				unhandled = true
@@ -1064,133 +1006,25 @@ func processExtensions(out *Certificate) error {
 					out.IssuingCertificateURL = append(out.IssuingCertificateURL, string(aiaDER))
 				}
 			}
-		} else if e.Id.Equal(oidExtensionAuthorityInfoAccess) {
-			// RFC 5280 4.2.2.1: Authority Information Access
-			var aia []authorityInfoAccess
-			if _, err = asn1.Unmarshal(e.Value, &aia); err != nil {
-				return fmt.Errorf("%d/%s auth info access: %w", extIdx, oidStr, err)
-			}
-
-			for _, v := range aia {
-				// GeneralName: uniformResourceIdentifier [6] IA5String
-				if v.Location.Tag != 6 {
-					continue
-				}
-				if v.Method.Equal(oidAuthorityInfoAccessOcsp) {
-					out.OCSPServer = append(out.OCSPServer, string(v.Location.Bytes))
-				} else if v.Method.Equal(oidAuthorityInfoAccessIssuers) {
-					out.IssuingCertificateURL = append(out.IssuingCertificateURL, string(v.Location.Bytes))
-				}
-			}
-		} else if e.Id.Equal(oidExtensionSignedCertificateTimestampList) {
-			err := parseSignedCertificateTimestampList(out, e)
-			if err != nil {
-				if !asn1.AllowPermissiveParsing {
-					return err
-				} else {
-					out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-				}
-			}
-		} else if e.Id.Equal(oidExtensionCTPrecertificatePoison) {
-			if e.Value[0] == 5 && e.Value[1] == 0 {
-				out.IsPrecert = true
-				continue
-			} else {
-				if !asn1.AllowPermissiveParsing {
-					return UnhandledCriticalExtension{e.Id, "malformed precert poison"}
-				}
-			}
-		} else if e.Id.Equal(oidBRTorServiceDescriptor) {
-			descs, err := parseTorServiceDescriptorSyntax(e)
-			if err != nil {
-				if !asn1.AllowPermissiveParsing {
-					return err
-				} else {
-					out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-				}
-			}
-			out.TorServiceDescriptors = descs
-		} else if e.Id.Equal(oidExtCABFOrganizationID) {
-			cabf := CABFOrganizationIDASN{}
-			_, err := asn1.Unmarshal(e.Value, &cabf)
-			if err != nil {
-				if !asn1.AllowPermissiveParsing {
-					return err
-				} else {
-					out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-				}
-			}
-			out.CABFOrganizationIdentifier = &CABFOrganizationIdentifier{
-				Scheme:    cabf.RegistrationSchemeIdentifier,
-				Country:   cabf.RegistrationCountry,
-				Reference: cabf.RegistrationReference,
-				State:     cabf.RegistrationStateOrProvince,
-			}
-		} else if e.Id.Equal(oidExtQCStatements) {
-			rawStatements := QCStatementsASN{}
-			_, err := asn1.Unmarshal(e.Value, &rawStatements.QCStatements)
-			if err != nil {
-				if !asn1.AllowPermissiveParsing {
-					return err
-				} else {
-					out.PermissiveErrors = append(out.PermissiveErrors, fmt.Errorf("extension %d/%s: %w", extIdx, oidStr, err))
-				}
-			}
-			qcStatements := QCStatements{}
-			if err := qcStatements.Parse(&rawStatements); err != nil {
-				return fmt.Errorf("%d/%s qcstatements: %w", extIdx, oidStr, err)
-			}
-			out.QCStatements = &qcStatements
+		} else {
+			// Unknown extensions are recorded if critical.
+			unhandled = true
 		}
+
 		if e.Critical && unhandled {
 			out.UnhandledCriticalExtensions = append(out.UnhandledCriticalExtensions, e.Id)
 		}
 	}
+
 	return nil
 }
 
 var x509negativeserial = godebug.New("x509negativeserial")
 
-func parseCertificate(in *certificate) (*Certificate, error) {
-	var err error
+func parseCertificate(der []byte, permissive ...bool) (*Certificate, error) {
 	cert := &Certificate{}
-	cert.Raw = in.Raw
 
-	// Fingerprints
-	cert.FingerprintMD5 = MD5Fingerprint(in.Raw)
-	cert.FingerprintSHA1 = SHA1Fingerprint(in.Raw)
-	cert.FingerprintSHA256 = SHA256Fingerprint(in.Raw)
-	cert.SPKIFingerprint = SHA256Fingerprint(in.TBSCertificate.PublicKey.Raw)
-	cert.TBSCertificateFingerprint = SHA256Fingerprint(in.TBSCertificate.Raw)
-
-	// Handle CT extensions and calculate related fields
-	tbsCert := in.TBSCertificate
-	originalExtensions := in.TBSCertificate.Extensions
-	// Blow away the raw data since it also includes CT data
-	tbsCert.Raw = nil
-	// Remove the CT extensions
-	extensions := make([]pkix.Extension, 0, len(originalExtensions))
-	for _, extension := range originalExtensions {
-		if extension.Id.Equal(oidExtensionCTPrecertificatePoison) {
-			continue
-		}
-		if extension.Id.Equal(oidExtensionSignedCertificateTimestampList) {
-			continue
-		}
-		extensions = append(extensions, extension)
-	}
-	tbsCert.Extensions = extensions
-	tbsbytes, err := asn1.Marshal(tbsCert)
-	if err != nil {
-		return nil, err
-	}
-	if tbsbytes == nil {
-		return nil, asn1.SyntaxError{Msg: "Trailing data"}
-	}
-	cert.FingerprintNoCT = SHA256Fingerprint(tbsbytes[:])
-
-	// Process the certificate
-	input := cryptobyte.String(in.Raw)
+	input := cryptobyte.String(der)
 	// we read the SEQUENCE including length and tag bytes so that
 	// we can populate Certificate.Raw, before unwrapping the
 	// SEQUENCE so it can be operated on
@@ -1201,12 +1035,6 @@ func parseCertificate(in *certificate) (*Certificate, error) {
 	if !input.ReadASN1(&input, cryptobyte_asn1.SEQUENCE) {
 		return nil, errors.New("x509: malformed certificate")
 	}
-
-	// Hash both SPKI and Subject to create a fingerprint that we can use to describe a CA
-	hasher := sha256.New()
-	hasher.Write(in.TBSCertificate.PublicKey.Raw)
-	hasher.Write(in.TBSCertificate.Subject.FullBytes)
-	cert.SPKISubjectFingerprint = hasher.Sum(nil)
 
 	var tbs cryptobyte.String
 	// do the same trick again as above to extract the raw
@@ -1236,18 +1064,13 @@ func parseCertificate(in *certificate) (*Certificate, error) {
 	if !tbs.ReadASN1Integer(serial) {
 		return nil, errors.New("x509: malformed serial number")
 	}
-
-	// zcrypto
-	/*
-		if serial.Sign() == -1 {
-			if x509negativeserial.Value() != "1" {
-				return nil, errors.New("x509: negative serial number")
-			} else {
-				x509negativeserial.IncNonDefault()
-			}
+	if serial.Sign() == -1 {
+		if x509negativeserial.Value() != "1" {
+			return nil, errors.New("x509: negative serial number")
+		} else {
+			x509negativeserial.IncNonDefault()
 		}
-	*/
-
+	}
 	cert.SerialNumber = serial
 
 	var sigAISeq cryptobyte.String
@@ -1272,20 +1095,16 @@ func parseCertificate(in *certificate) (*Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	cert.Signature = in.SignatureValue.RightAlign()
 	cert.SignatureAlgorithm = getSignatureAlgorithmFromAI(sigAI)
-	cert.SignatureAlgorithmOID = sigAI.Algorithm
 
 	var issuerSeq cryptobyte.String
 	if !tbs.ReadASN1Element(&issuerSeq, cryptobyte_asn1.SEQUENCE) {
 		return nil, errors.New("x509: malformed issuer")
 	}
 	cert.RawIssuer = issuerSeq
-	issuerRDNs, err := parseName(issuerSeq)
-	if err != nil {
+	if err := parseName(issuerSeq, &cert.Issuer); err != nil {
 		return nil, err
 	}
-	cert.Issuer.FillFromRDNSequence(issuerRDNs)
 
 	var validity cryptobyte.String
 	if !tbs.ReadASN1(&validity, cryptobyte_asn1.SEQUENCE) {
@@ -1295,21 +1114,15 @@ func parseCertificate(in *certificate) (*Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	cert.ValidityPeriod = int(cert.NotAfter.Sub(cert.NotBefore).Seconds())
-
-	cert.IssuerUniqueId = in.TBSCertificate.UniqueId
-	cert.SubjectUniqueId = in.TBSCertificate.SubjectUniqueId
 
 	var subjectSeq cryptobyte.String
 	if !tbs.ReadASN1Element(&subjectSeq, cryptobyte_asn1.SEQUENCE) {
 		return nil, errors.New("x509: malformed issuer")
 	}
 	cert.RawSubject = subjectSeq
-	subjectRDNs, err := parseName(subjectSeq)
-	if err != nil {
+	if err := parseName(subjectSeq, &cert.Subject); err != nil {
 		return nil, err
 	}
-	cert.Subject.FillFromRDNSequence(subjectRDNs)
 
 	var spki cryptobyte.String
 	if !tbs.ReadASN1Element(&spki, cryptobyte_asn1.SEQUENCE) {
@@ -1336,53 +1149,33 @@ func parseCertificate(in *certificate) (*Certificate, error) {
 		cert.PublicKey, err = parsePublicKey(&publicKeyInfo{
 			Algorithm: pkAI,
 			PublicKey: spk,
-		})
+		}, permissive...)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// zcrypto: Check if self-signed
-	if bytes.Equal(cert.RawSubject, cert.RawIssuer) {
-		// Possibly self-signed, check the signature against itself.
-		// Skip in FIPS 140-only mode when the signature algorithm uses
-		// a hash that panics (MD5, SHA-1). The self-signed flag is informational.
-		if !fips140only.Enforced() || !signatureUsesNonFIPSHash(cert.SignatureAlgorithm) {
-			if err := cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature); err == nil {
-				cert.SelfSigned = true
-			}
-		}
-	}
-
 	if cert.Version > 1 {
 		if !tbs.SkipOptionalASN1(cryptobyte_asn1.Tag(1).ContextSpecific()) {
-			// TODO: zcrypto, continue processing?
 			return nil, errors.New("x509: malformed issuerUniqueID")
 		}
 		if !tbs.SkipOptionalASN1(cryptobyte_asn1.Tag(2).ContextSpecific()) {
-			// TODO: zcrypto, continue processing?
 			return nil, errors.New("x509: malformed subjectUniqueID")
 		}
 		if cert.Version == 3 {
 			var extensions cryptobyte.String
 			var present bool
 			if !tbs.ReadOptionalASN1(&extensions, &present, cryptobyte_asn1.Tag(3).Constructed().ContextSpecific()) {
-				// TODO: zcrypto, continue processing?
 				return nil, errors.New("x509: malformed extensions")
 			}
 			if present {
+				seenExts := make(map[string]bool)
 				if !extensions.ReadASN1(&extensions, cryptobyte_asn1.SEQUENCE) {
-					// TODO: zcrypto, continue processing?
 					return nil, errors.New("x509: malformed extensions")
 				}
-
-				cert.ExtensionsMap = make(map[string]pkix.Extension, 8)
-				// TODO: Guess a better allocation size
-
 				for !extensions.Empty() {
 					var extension cryptobyte.String
 					if !extensions.ReadASN1(&extension, cryptobyte_asn1.SEQUENCE) {
-						// TODO: zcrypto, continue processing?
 						return nil, errors.New("x509: malformed extension")
 					}
 					ext, err := parseExtension(extension)
@@ -1390,12 +1183,11 @@ func parseCertificate(in *certificate) (*Certificate, error) {
 						return nil, err
 					}
 					oidStr := ext.Id.String()
-					if _, exists := cert.ExtensionsMap[oidStr]; exists {
-						// TODO: zcrypto, support duplicate extensions?
+					if seenExts[oidStr] {
 						return nil, fmt.Errorf("x509: certificate contains duplicate extension with OID %q", oidStr)
 					}
+					seenExts[oidStr] = true
 					cert.Extensions = append(cert.Extensions, ext)
-					cert.ExtensionsMap[oidStr] = ext
 				}
 				err = processExtensions(cert)
 				if err != nil {
@@ -1409,6 +1201,7 @@ func parseCertificate(in *certificate) (*Certificate, error) {
 	if !input.ReadASN1BitString(&signature) {
 		return nil, errors.New("x509: malformed signature")
 	}
+	cert.Signature = signature.RightAlign()
 
 	return cert, nil
 }
@@ -1419,43 +1212,43 @@ func parseCertificate(in *certificate) (*Certificate, error) {
 // numbers. This behavior can be restored by including "x509negativeserial=1" in
 // the GODEBUG environment variable.
 func ParseCertificate(der []byte) (*Certificate, error) {
-	var cert certificate
-	rest, err := asn1.Unmarshal(der, &cert)
+	cert, err := parseCertificate(der)
 	if err != nil {
 		return nil, err
 	}
-	if len(rest) > 0 {
-		return nil, asn1.SyntaxError{Msg: "trailing data"}
+	if len(der) != len(cert.Raw) {
+		return nil, errors.New("x509: trailing data")
 	}
+	return cert, nil
+}
 
-	return parseCertificate(&cert)
+// ParseCertificateLegacy parses certificates using excrypto's legacy TLS
+// compatibility rules, including accepting RSA SubjectPublicKeyInfo without
+// an encoded NULL AlgorithmIdentifier parameter.
+func ParseCertificateLegacy(der []byte) (*Certificate, error) {
+	cert, err := parseCertificate(der, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(der) != len(cert.Raw) {
+		return nil, errors.New("x509: trailing data")
+	}
+	return cert, nil
 }
 
 // ParseCertificates parses one or more certificates from the given ASN.1 DER
 // data. The certificates must be concatenated with no intermediate padding.
 func ParseCertificates(der []byte) ([]*Certificate, error) {
-	var v []*certificate
-
+	var certs []*Certificate
 	for len(der) > 0 {
-		cert := new(certificate)
-		var err error
-		der, err = asn1.Unmarshal(der, cert)
+		cert, err := parseCertificate(der)
 		if err != nil {
 			return nil, err
 		}
-		v = append(v, cert)
+		certs = append(certs, cert)
+		der = der[len(cert.Raw):]
 	}
-
-	ret := make([]*Certificate, len(v))
-	for i, ci := range v {
-		cert, err := parseCertificate(ci)
-		if err != nil {
-			return nil, err
-		}
-		ret[i] = cert
-	}
-
-	return ret, nil
+	return certs, nil
 }
 
 // The X.509 standards confusingly 1-indexed the version names, but 0-indexed
@@ -1536,11 +1329,9 @@ func ParseRevocationList(der []byte) (*RevocationList, error) {
 		return nil, errors.New("x509: malformed issuer")
 	}
 	rl.RawIssuer = issuerSeq
-	issuerRDNs, err := parseName(issuerSeq)
-	if err != nil {
+	if err := parseName(issuerSeq, &rl.Issuer); err != nil {
 		return nil, err
 	}
-	rl.Issuer.FillFromRDNSequence(issuerRDNs)
 
 	rl.ThisUpdate, err = readASN1Time(&tbs)
 	if err != nil {

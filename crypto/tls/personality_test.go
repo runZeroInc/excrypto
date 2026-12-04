@@ -256,7 +256,7 @@ func TestPersonalityEndToEnd(t *testing.T) {
 		cli, srv := localPipe(t)
 		rec := &serverWriteRecorder{Conn: srv}
 
-		serverConfig := testConfigServer.Clone()
+		serverConfig := testConfigServer().Clone()
 		serverConfig.MaxVersion = VersionTLS12
 		serverConfig.Personality = p
 
@@ -269,7 +269,7 @@ func TestPersonalityEndToEnd(t *testing.T) {
 			server.Close()
 		}()
 
-		clientConfig := testConfigClient.Clone()
+		clientConfig := testConfigClient().Clone()
 		clientConfig.MaxVersion = VersionTLS12
 		clientConfig.ServerName = "test.golang.example"
 		client := Client(cli, clientConfig)
@@ -406,7 +406,7 @@ func TestCoalesceHandshakeFlight(t *testing.T) {
 		cli, srv := localPipe(t)
 		rec := &serverWriteRecorder{Conn: srv}
 
-		serverConfig := testConfigServer.Clone()
+		serverConfig := testConfigServer().Clone()
 		serverConfig.MaxVersion = VersionTLS12
 		serverConfig.Personality = p
 
@@ -419,7 +419,7 @@ func TestCoalesceHandshakeFlight(t *testing.T) {
 			server.Close()
 		}()
 
-		clientConfig := testConfigClient.Clone()
+		clientConfig := testConfigClient().Clone()
 		clientConfig.MaxVersion = VersionTLS12
 		clientConfig.ServerName = "test.golang.example"
 		client := Client(cli, clientConfig)

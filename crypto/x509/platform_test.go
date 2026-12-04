@@ -5,18 +5,16 @@
 package x509
 
 import (
+	"crypto/rand"
 	"encoding/pem"
+	"github.com/runZeroInc/excrypto/crypto/ecdsa"
+	"github.com/runZeroInc/excrypto/crypto/elliptic"
 	"math/big"
 	"os"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
-
-	"crypto/rand"
-
-	"github.com/runZeroInc/excrypto/crypto/ecdsa"
-	"github.com/runZeroInc/excrypto/crypto/elliptic"
 )
 
 // In order to run this test suite locally, you need to insert the test root, at

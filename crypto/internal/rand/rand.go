@@ -5,12 +5,13 @@
 package rand
 
 import (
-	"io"
-
 	"github.com/runZeroInc/excrypto/crypto/internal/boring"
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140/drbg"
 	"github.com/runZeroInc/excrypto/crypto/internal/randutil"
+	"github.com/runZeroInc/excrypto/crypto/subtle"
 	"github.com/runZeroInc/excrypto/internal/godebug"
+	"io"
+	_ "unsafe"
 )
 
 // defaultReader aliases [drbg.DefaultReader], so that [reader]
@@ -26,7 +27,7 @@ func (r reader) Read(b []byte) (n int, err error) {
 		}
 		return len(b), nil
 	}
-	drbg.Read(b)
+	subtle.WithDataIndependentTiming(func() { drbg.Read(b) })
 	return len(b), nil
 }
 

@@ -20,14 +20,12 @@ import (
 	rtls "crypto/tls"
 
 	"github.com/runZeroInc/excrypto/crypto"
+	"github.com/runZeroInc/excrypto/crypto/rsa"
 
 	"crypto/rand"
 
 	"github.com/runZeroInc/excrypto/crypto/sha512"
 	utls "github.com/runZeroInc/excrypto/crypto/tls"
-
-	"github.com/runZeroInc/excrypto/crypto/rsa"
-
 	"github.com/runZeroInc/excrypto/crypto/x509"
 )
 
@@ -280,6 +278,10 @@ type ConnectionState struct {
 	HandshakeComplete          bool                           // TLS handshake is complete
 	DidResume                  bool                           // connection resumes a previous TLS connection
 	CipherSuite                uint16                         // cipher suite in use (TLS_RSA_WITH_RC4_128_SHA, ...)
+	CurveID                    CurveID                        // negotiated key exchange named group
+	KeyExchange                utls.KeyExchangeInfo           // negotiated key exchange mechanism and parameter size
+	PeerSignatureScheme        utls.SignatureScheme           // peer signature scheme used for the handshake
+	ServerExtensions           utls.ServerExtensionsInfo      // server-sent extension codes
 	NegotiatedProtocol         string                         // negotiated next protocol (from Config.NextProtos)
 	NegotiatedProtocolIsMutual bool                           // negotiated protocol was advertised by server
 	ServerName                 string                         // server name requested by client, if any (server side only)
@@ -287,6 +289,178 @@ type ConnectionState struct {
 	VerifiedChains             []x509.CertificateChain        // verified chains built from PeerCertificates
 	ClientCertificateRequested bool                           // indicates that the server has requested a certificate
 	ClientCertificateRequest   *utls.ClientCertificateRequest // the client certificate request details
+}
+
+// legacyKeyExchangeInfo describes a key exchange from the cipher suite and,
+// when known, the algorithm, named group and DH prime size observed in the
+// ServerKeyExchange.
+func legacyKeyExchangeInfo(version, cipherSuite uint16, peerCertificates []*x509.Certificate, algorithm string, curve CurveID, primeBits int) utls.KeyExchangeInfo {
+	info := utls.CurveInfo(utls.CurveID(curve))
+	name := nameForSuite(cipherSuite)
+	switch {
+	case algorithm != "":
+		info.Algorithm = algorithm
+	case version == utls.VersionTLS13 || curve != 0:
+		// The named group determines the algorithm.
+	case strings.Contains(name, "_ECDHE_"):
+		info.Algorithm = "ECDHE"
+	case strings.Contains(name, "_DHE_") || strings.Contains(name, "_DH_anon_"):
+		info.Algorithm = "DHE"
+	case strings.HasPrefix(name, "TLS_RSA_"):
+		info.Algorithm = "RSA"
+	}
+	switch info.Algorithm {
+	case "DHE":
+		if curve == 0 {
+			info.ParameterSize = primeBits
+		}
+	case "RSA":
+		if len(peerCertificates) != 0 {
+			if publicKey, ok := peerCertificates[0].PublicKey.(*rsa.PublicKey); ok {
+				info.ParameterSize = publicKey.N.BitLen()
+			}
+		}
+	}
+	return info
+}
+
+// legacySignatureScheme maps a TLS 1.2 SignatureAndHashAlgorithm pair to the
+// corresponding crypto/tls SignatureScheme.
+func legacySignatureScheme(sigAndHash SigAndHash) utls.SignatureScheme {
+	switch sigAndHash.Signature {
+	case signatureRSA:
+		switch sigAndHash.Hash {
+		case hashSHA1:
+			return utls.PKCS1WithSHA1
+		case hashSHA256:
+			return utls.PKCS1WithSHA256
+		case hashSHA384:
+			return utls.PKCS1WithSHA384
+		case hashSHA512:
+			return utls.PKCS1WithSHA512
+		}
+	case signatureECDSA:
+		switch sigAndHash.Hash {
+		case hashSHA1:
+			return utls.ECDSAWithSHA1
+		case hashSHA256:
+			return utls.ECDSAWithP256AndSHA256
+		case hashSHA384:
+			return utls.ECDSAWithP384AndSHA384
+		case hashSHA512:
+			return utls.ECDSAWithP521AndSHA512
+		}
+	}
+	return 0
+}
+
+// keyAgreementSignatureScheme returns the signature scheme used to sign a
+// ServerKeyExchange, if the legacy handshake used an explicit TLS 1.2 scheme.
+func keyAgreementSignatureScheme(ka keyAgreement) utls.SignatureScheme {
+	switch ka := ka.(type) {
+	case *ecdheKeyAgreement:
+		if signed, ok := ka.auth.(*signedKeyAgreement); ok && signed.version >= VersionTLS12 {
+			return legacySignatureScheme(signed.sh)
+		}
+	case *dheKeyAgreement:
+		if signed, ok := ka.auth.(*signedKeyAgreement); ok && signed.version >= VersionTLS12 {
+			return legacySignatureScheme(signed.sh)
+		}
+	}
+	return 0
+}
+
+// legacyServerExtensions parses the ServerHello extension IDs in wire order.
+func legacyServerExtensions(serverHello *serverHelloMsg) utls.ServerExtensionsInfo {
+	info := utls.ServerExtensionsInfo{}
+	if serverHello == nil {
+		return info
+	}
+	raw := serverHello.raw
+	if len(raw) >= 4 {
+		p := 4
+		if len(raw) < p+34 {
+			return info
+		}
+		p = 4 + 2 + 32
+		if p >= len(raw) {
+			return info
+		}
+		p += 1 + int(raw[p])
+		if p+3 > len(raw) {
+			return info
+		}
+		p += 3 // cipher suite and compression method
+		if p+2 > len(raw) {
+			return info
+		}
+		extensionLen := int(raw[p])<<8 | int(raw[p+1])
+		p += 2
+		end := p + extensionLen
+		if end > len(raw) {
+			end = len(raw)
+		}
+		for p+4 <= end {
+			id := uint16(raw[p])<<8 | uint16(raw[p+1])
+			length := int(raw[p+2])<<8 | int(raw[p+3])
+			p += 4
+			info.ServerHello = append(info.ServerHello, id)
+			p += length
+		}
+	}
+	appendUnique := func(id uint16) {
+		for _, existing := range info.ServerHello {
+			if existing == id {
+				return
+			}
+		}
+		info.ServerHello = append(info.ServerHello, id)
+	}
+	if len(info.ServerHello) == 0 {
+		if serverHello.nextProtoNeg {
+			appendUnique(extensionNextProtoNeg)
+		}
+		if serverHello.ocspStapling {
+			appendUnique(extensionStatusRequest)
+		}
+		if serverHello.ticketSupported {
+			appendUnique(extensionSessionTicket)
+		}
+		if serverHello.secureRenegotiation {
+			appendUnique(extensionRenegotiationInfo)
+		}
+		if serverHello.alpnProtocol != "" {
+			appendUnique(extensionALPN)
+		}
+		if serverHello.heartbeatEnabled {
+			appendUnique(extensionHeartbeat)
+		}
+		if serverHello.extendedRandomEnabled {
+			appendUnique(extensionExtendedRandom)
+		}
+		if serverHello.extendedMasterSecret {
+			appendUnique(extensionExtendedMasterSecret)
+		}
+		if len(serverHello.scts) > 0 {
+			appendUnique(extensionSCT)
+		}
+	}
+	return info
+}
+
+// keyAgreementInfo returns the algorithm, named group and DH prime size that
+// ka holds after a ServerKeyExchange was generated or processed.
+func keyAgreementInfo(ka keyAgreement) (algorithm string, curve CurveID, primeBits int) {
+	switch ka := ka.(type) {
+	case *ecdheKeyAgreement:
+		return "ECDHE", CurveID(ka.curveID), 0
+	case *dheKeyAgreement:
+		if ka.p != nil {
+			primeBits = ka.p.BitLen()
+		}
+		return "DHE", 0, primeBits
+	}
+	return "", 0, 0
 }
 
 // ConnectionStateFromStdlibTLS returns a zcrypto/tls.Connection state from a crypto/tls.ConnectionState
@@ -304,7 +478,7 @@ func ConnectionStateFromStdlibTLS(tlsState rtls.ConnectionState) *ConnectionStat
 	}
 	// Convert PeerCertificates
 	for _, cert := range tlsState.PeerCertificates {
-		certCopy, e := x509.ParseCertificate(cert.Raw)
+		certCopy, e := x509.ParseCertificateLegacy(cert.Raw)
 		if e != nil {
 			continue
 		}
@@ -314,7 +488,7 @@ func ConnectionStateFromStdlibTLS(tlsState rtls.ConnectionState) *ConnectionStat
 	for _, chain := range tlsState.VerifiedChains {
 		chainCopy := x509.CertificateChain{}
 		for _, cert := range chain {
-			certCopy, e := x509.ParseCertificate(cert.Raw)
+			certCopy, e := x509.ParseCertificateLegacy(cert.Raw)
 			if e != nil {
 				continue
 			}
@@ -322,6 +496,8 @@ func ConnectionStateFromStdlibTLS(tlsState rtls.ConnectionState) *ConnectionStat
 		}
 		state.VerifiedChains = append(state.VerifiedChains, chainCopy)
 	}
+	state.CurveID = CurveID(tlsState.CurveID)
+	state.KeyExchange = legacyKeyExchangeInfo(tlsState.Version, tlsState.CipherSuite, state.PeerCertificates, "", state.CurveID, 0)
 	return state
 }
 
@@ -801,9 +977,13 @@ func (c *Config) getCertificateForName(name string) *Certificate {
 	// try replacing labels in the name with wildcards until we get a
 	// match.
 	labels := strings.Split(name, ".")
-	for i := range labels {
-		labels[i] = "*"
-		candidate := strings.Join(labels, ".")
+	for wildcardCount := len(labels) - 1; wildcardCount >= 1; wildcardCount-- {
+		candidateLabels := make([]string, wildcardCount)
+		for i := range candidateLabels {
+			candidateLabels[i] = "*"
+		}
+		candidateLabels = append(candidateLabels, labels[wildcardCount:]...)
+		candidate := strings.Join(candidateLabels, ".")
 		if cert, ok := c.NameToCertificate[candidate]; ok {
 			return cert
 		}
@@ -837,7 +1017,7 @@ func (c *Config) BuildNameToCertificate() {
 	c.NameToCertificate = make(map[string]*Certificate)
 	for i := range c.Certificates {
 		cert := &c.Certificates[i]
-		x509Cert, err := x509.ParseCertificate(cert.Certificate[0])
+		x509Cert, err := x509.ParseCertificateLegacy(cert.Certificate[0])
 		if err != nil {
 			continue
 		}

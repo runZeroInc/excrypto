@@ -5,7 +5,6 @@
 package tls
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -338,8 +337,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 			})
 		})
 	}
-	// pre_shared_key must be the last extension
-	if len(m.pskIdentities) > 0 && (echInner || len(m.encryptedClientHello) == 0 || bytes.Equal(m.encryptedClientHello, []byte{byte(innerECHExt)})) {
+	if len(m.pskIdentities) > 0 { // pre_shared_key must be the last extension
 		// RFC 8446, Section 4.2.11
 		exts.AddUint16(extensionPreSharedKey)
 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
@@ -802,6 +800,10 @@ type serverHelloMsg struct {
 	cookie        []byte
 	selectedGroup CurveID
 
+	// extensions lists the extension types in wire order. It is populated by
+	// unmarshal only.
+	extensions []uint16
+
 	// personality, when set, puts the extensions this message carries into the
 	// order the modelled stack emits them. It is set on the server side only,
 	// and only from Config.Personality, so it is nil for every other caller
@@ -970,6 +972,7 @@ func (m *serverHelloMsg) unmarshal(data []byte) bool {
 			return false
 		}
 		seenExts[extension] = true
+		m.extensions = append(m.extensions, extension)
 
 		switch extension {
 		case extensionStatusRequest:
@@ -1073,6 +1076,11 @@ type encryptedExtensionsMsg struct {
 	earlyData               bool
 	echRetryConfigs         []byte
 	serverNameAck           bool
+	supportedCurves         []CurveID
+
+	// extensions lists the extension types in wire order. It is populated by
+	// unmarshal only.
+	extensions []uint16
 }
 
 func (m *encryptedExtensionsMsg) marshal() ([]byte, error) {
@@ -1112,10 +1120,39 @@ func (m *encryptedExtensionsMsg) marshal() ([]byte, error) {
 				b.AddUint16(extensionServerName)
 				b.AddUint16(0) // empty extension_data
 			}
+			if len(m.supportedCurves) > 0 {
+				// RFC 8446, Section 4.2.7
+				b.AddUint16(extensionSupportedCurves)
+				b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+					b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+						for _, curve := range m.supportedCurves {
+							b.AddUint16(uint16(curve))
+						}
+					})
+				})
+			}
 		})
 	})
 
 	return b.Bytes()
+}
+
+// parseSupportedCurves parses a supported_groups extension body. It returns
+// nil if the body is malformed or empty.
+func parseSupportedCurves(data cryptobyte.String) []CurveID {
+	var list cryptobyte.String
+	if !data.ReadUint16LengthPrefixed(&list) || !data.Empty() || list.Empty() {
+		return nil
+	}
+	var curves []CurveID
+	for !list.Empty() {
+		var curve uint16
+		if !list.ReadUint16(&curve) {
+			return nil
+		}
+		curves = append(curves, CurveID(curve))
+	}
+	return curves
 }
 
 func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
@@ -1141,6 +1178,7 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 			return false
 		}
 		seenExts[extension] = true
+		m.extensions = append(m.extensions, extension)
 
 		switch extension {
 		case extensionALPN:
@@ -1154,6 +1192,11 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 				return false
 			}
 			m.alpnProtocol = string(proto)
+		case extensionSupportedCurves:
+			// RFC 8446, Section 4.2.7. A malformed list is ignored, as the
+			// extension is informational.
+			m.supportedCurves = parseSupportedCurves(extData)
+			continue
 		case extensionQUICTransportParameters:
 			m.quicTransportParameters = make([]byte, len(extData))
 			if !extData.CopyBytes(m.quicTransportParameters) {
@@ -1172,6 +1215,16 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 				return false
 			}
 			m.serverNameAck = true
+		case extensionStatusRequest, extensionSupportedPoints,
+			extensionSignatureAlgorithms, extensionSCT,
+			extensionExtendedMasterSecret, extensionSessionTicket,
+			extensionPreSharedKey, extensionSupportedVersions,
+			extensionCookie, extensionPSKModes,
+			extensionCertificateAuthorities, extensionSignatureAlgorithmsCert,
+			extensionKeyShare, extensionRenegotiationInfo,
+			extensionECHOuterExtensions:
+			// Not allowed in EncryptedExtensions.
+			return false
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1296,6 +1349,18 @@ func (m *newSessionTicketMsgTLS13) unmarshal(data []byte) bool {
 			if !extData.ReadUint32(&m.maxEarlyData) {
 				return false
 			}
+		case extensionServerName, extensionStatusRequest,
+			extensionSupportedCurves, extensionSupportedPoints,
+			extensionSignatureAlgorithms, extensionALPN, extensionSCT,
+			extensionExtendedMasterSecret, extensionSessionTicket,
+			extensionPreSharedKey, extensionSupportedVersions,
+			extensionCookie, extensionPSKModes,
+			extensionCertificateAuthorities, extensionSignatureAlgorithmsCert,
+			extensionKeyShare, extensionQUICTransportParameters,
+			extensionRenegotiationInfo, extensionECHOuterExtensions,
+			extensionEncryptedClientHello:
+			// Not allowed in TLS 1.3 NewSessionTicket.
+			return false
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1440,6 +1505,15 @@ func (m *certificateRequestMsgTLS13) unmarshal(data []byte) bool {
 				}
 				m.certificateAuthorities = append(m.certificateAuthorities, ca)
 			}
+		case extensionSupportedCurves, extensionSupportedPoints,
+			extensionALPN, extensionExtendedMasterSecret,
+			extensionSessionTicket, extensionPreSharedKey,
+			extensionEarlyData, extensionSupportedVersions,
+			extensionCookie, extensionPSKModes, extensionKeyShare,
+			extensionQUICTransportParameters, extensionRenegotiationInfo,
+			extensionECHOuterExtensions, extensionEncryptedClientHello:
+			// Not allowed in TLS 1.3 CertificateRequest.
+			return false
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1650,6 +1724,18 @@ func unmarshalCertificate(s *cryptobyte.String, certificate *Certificate) bool {
 					certificate.SignedCertificateTimestamps = append(
 						certificate.SignedCertificateTimestamps, sct)
 				}
+			case extensionServerName, extensionSupportedCurves,
+				extensionSupportedPoints, extensionSignatureAlgorithms,
+				extensionALPN, extensionExtendedMasterSecret,
+				extensionSessionTicket, extensionPreSharedKey,
+				extensionEarlyData, extensionSupportedVersions,
+				extensionCookie, extensionPSKModes,
+				extensionCertificateAuthorities, extensionSignatureAlgorithmsCert,
+				extensionKeyShare, extensionQUICTransportParameters,
+				extensionRenegotiationInfo, extensionECHOuterExtensions,
+				extensionEncryptedClientHello:
+				// Not allowed in Certificate.
+				return false
 			default:
 				// Ignore unknown extensions.
 				continue

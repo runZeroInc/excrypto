@@ -178,6 +178,87 @@ func isPQKeyExchange(curve CurveID) bool {
 	}
 }
 
+// SupportedCurveIDs returns every key exchange group this package can
+// negotiate as a client when it is listed in [Config.CurvePreferences], in the
+// package's preference order. Groups for which [CurveInfo] reports PostQuantum
+// are TLS 1.3 only. FIPS 140-3 mode may restrict the list further. The
+// returned slice is a new copy on every call.
+func SupportedCurveIDs() []CurveID {
+	return curvePreferenceOrder()
+}
+
+// CurveInfo describes the named group id as a key exchange. Algorithm is
+// "ECDHE" for elliptic curve and hybrid groups, "MLKEM" for pure ML-KEM, "DHE"
+// for finite-field groups, and empty for groups this package does not know.
+// CurveName is the IANA TLS Supported Groups name, or id.String() for an
+// unknown group. CurveInfo of zero is the zero KeyExchangeInfo.
+func CurveInfo(id CurveID) KeyExchangeInfo {
+	info := KeyExchangeInfo{Curve: id}
+	switch id {
+	case 0:
+		return KeyExchangeInfo{}
+	case CurveP256:
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "secp256r1", 256
+	case CurveP384:
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "secp384r1", 384
+	case CurveP521:
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "secp521r1", 521
+	case X25519:
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "x25519", 255
+	case X25519MLKEM768:
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "X25519MLKEM768", 768
+	case SecP256r1MLKEM768:
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "SecP256r1MLKEM768", 768
+	case SecP384r1MLKEM1024:
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "SecP384r1MLKEM1024", 1024
+	case MLKEM1024:
+		info.Algorithm, info.CurveName, info.ParameterSize = "MLKEM", "MLKEM1024", 1024
+	case ffdhe2048Group:
+		info.Algorithm, info.CurveName, info.ParameterSize = "DHE", "ffdhe2048", 2048
+	default:
+		info.CurveName = id.String()
+	}
+	info.PostQuantum = isPQKeyExchange(id)
+	info.Hybrid = info.PostQuantum && id != MLKEM1024
+	return info
+}
+
+// keyExchangeInfo returns the KeyExchangeInfo reported in ConnectionState.
+func keyExchangeInfo(version uint16, cipherSuiteID uint16, curve CurveID, didResume bool, peerCertificates []*x509.Certificate, localCertificate [][]byte) KeyExchangeInfo {
+	info := CurveInfo(curve)
+
+	if version == VersionTLS13 {
+		if curve == 0 && didResume {
+			info.Algorithm = "PSK"
+		}
+		return info
+	}
+
+	suite := cipherSuiteByID(cipherSuiteID)
+	if suite != nil && suite.flags&suiteECDHE != 0 {
+		info.Algorithm = "ECDHE"
+		return info
+	}
+	if suite != nil {
+		info.Algorithm = "RSA"
+	}
+
+	var publicKey *rsa.PublicKey
+	if len(peerCertificates) != 0 {
+		publicKey, _ = peerCertificates[0].PublicKey.(*rsa.PublicKey)
+	}
+	if publicKey == nil && len(localCertificate) != 0 {
+		if cert, err := x509.ParseCertificate(localCertificate[0]); err == nil {
+			publicKey, _ = cert.PublicKey.(*rsa.PublicKey)
+		}
+	}
+	if publicKey != nil {
+		info.ParameterSize = publicKey.N.BitLen()
+	}
+
+	return info
+}
+
 // TLS 1.3 Key Share. See RFC 8446, Section 4.2.8.
 type keyShare struct {
 	group CurveID
@@ -250,6 +331,53 @@ const (
 // include downgrade canaries even if it's using its highers supported version.
 var testingOnlyForceDowngradeCanary bool
 
+// KeyExchangeInfo describes the negotiated TLS key exchange.
+type KeyExchangeInfo struct {
+	// Algorithm is the key exchange algorithm: "ECDHE" (including hybrid
+	// post-quantum groups), "MLKEM", "DHE", "RSA" (key transport), or "PSK"
+	// (TLS 1.3 resumption without a key share).
+	Algorithm string
+
+	// Curve is the negotiated named group. It is zero when the key exchange
+	// does not use a named group.
+	Curve CurveID
+
+	// CurveName is the IANA TLS Supported Groups name of Curve, such as
+	// "secp384r1", "x25519" or "X25519MLKEM768".
+	CurveName string
+
+	// ParameterSize is the key exchange parameter size in bits: the curve
+	// size, the ML-KEM parameter set (768 or 1024) for ML-KEM and hybrid
+	// groups, the prime size for finite-field DH, or the RSA modulus size for
+	// RSA key transport.
+	ParameterSize int
+
+	// PostQuantum reports whether Curve includes an ML-KEM component.
+	PostQuantum bool
+
+	// Hybrid reports whether Curve combines ML-KEM with a classical ECDH
+	// group.
+	Hybrid bool
+}
+
+// ServerExtensionsInfo lists the extensions a server sent during a client
+// handshake, as extension type codes in wire order.
+type ServerExtensionsInfo struct {
+	// HelloRetryRequest lists the HelloRetryRequest extensions, if the server
+	// sent one.
+	HelloRetryRequest []uint16
+
+	// ServerHello lists the ServerHello extensions.
+	ServerHello []uint16
+
+	// EncryptedExtensions lists the TLS 1.3 EncryptedExtensions extensions.
+	EncryptedExtensions []uint16
+
+	// SupportedGroups is the supported_groups list a TLS 1.3 server sent in
+	// EncryptedExtensions, in the server's order.
+	SupportedGroups []CurveID
+}
+
 // ConnectionState records basic TLS details about the connection.
 type ConnectionState struct {
 	// ClientCertificateRequested is set by an excrypto-aware server when it
@@ -276,6 +404,10 @@ type ConnectionState struct {
 	// TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_AES_128_GCM_SHA256).
 	CipherSuite uint16
 
+	// KeyExchange describes the negotiated key exchange mechanism and
+	// parameter size. It is populated after the handshake completes.
+	KeyExchange KeyExchangeInfo
+
 	// CurveID is the key exchange mechanism used for the connection. The name
 	// refers to elliptic curves for legacy reasons, see [CurveID]. If a legacy
 	// RSA key exchange is used, this value is zero.
@@ -295,7 +427,8 @@ type ConnectionState struct {
 
 	// PeerCertificates are the parsed certificates sent by the peer, in the
 	// order in which they were sent. The first element is the leaf certificate
-	// that the connection is verified against.
+	// that the connection is verified against, the rest are unverified
+	// certificates that can be used as intermediates to build a chain.
 	//
 	// On the client side, it can't be empty. On the server side, it can be
 	// empty if Config.ClientAuth is not RequireAnyClientCert or
@@ -344,6 +477,17 @@ type ConnectionState struct {
 
 	// ekm is a closure exposed via ExportKeyingMaterial.
 	ekm func(label string, context []byte, length int) ([]byte, error)
+
+	// PeerSignatureScheme is the signature scheme the peer used to sign the
+	// handshake: on a client, the server's TLS 1.3 CertificateVerify or TLS
+	// 1.2 ServerKeyExchange; on a server, the client's CertificateVerify. It
+	// is zero when the peer sent no signature with an explicit scheme, such
+	// as for resumption, RSA key transport, or TLS 1.0 and 1.1.
+	PeerSignatureScheme SignatureScheme
+
+	// ServerExtensions lists the extensions the server sent. It is set on
+	// client connections only.
+	ServerExtensions ServerExtensionsInfo
 
 	// testingOnlyPeerSignatureAlgorithm is the signature algorithm used by the
 	// peer to sign the handshake. It is not set for resumed connections.
@@ -551,6 +695,10 @@ type CertificateRequestInfo struct {
 	// Version is the TLS version that was negotiated for this connection.
 	Version uint16
 
+	// noFIPS140Restrictions mirrors Config.noFIPS140Restrictions for use with
+	// SupportsCertificate.
+	noFIPS140Restrictions bool
+
 	// ctx is the context of the handshake that is in progress.
 	ctx context.Context
 }
@@ -677,11 +825,28 @@ type Config struct {
 	// value of the returned Config.
 	GetConfigForClient func(*ClientHelloInfo) (*Config, error)
 
+	// UPKIRevocation controls checking server certificates against a local
+	// UPKI revocation cache.
+	//
+	// With the zero value, a platform-default cache is automatically used, if
+	// one is available. It rejects certificates reported as revoked, but
+	// permits certificates that are not covered by the cache data or contain no
+	// embedded SCTs. The GODEBUG setting tlsupki=0 disables checking for
+	// configurations that rely on the platform-default cache. This is the
+	// default for programs targeting Go 1.27 or earlier.
+	//
+	// UPKIRevocation applies only to client-side verification of server
+	// certificates.
+	UPKIRevocation UPKIRevocationConfig
+
 	// VerifyPeerCertificate, if not nil, is called after normal
 	// certificate verification by either a TLS client or server. It
 	// receives the raw ASN.1 certificates provided by the peer and also
-	// any verified chains that normal processing found. If it returns a
-	// non-nil error, the handshake is aborted and that error results.
+	// any verified chains that normal processing found. The first element of
+	// rawCerts is the leaf certificate that the connection is verified against,
+	// the rest are unverified certificates that can be used as intermediates to
+	// build a chain. If it returns a non-nil error, the handshake is aborted
+	// and that error results.
 	//
 	// If normal verification fails then the handshake will abort before
 	// considering this callback. If normal verification is disabled (on the
@@ -840,6 +1005,20 @@ type Config struct {
 	// GODEBUG=tlsmlkem=0 or the GODEBUG=tlssecpmlkem=0 environment variable.
 	CurvePreferences []CurveID
 
+	// CipherSuitesTLS13, when non-nil, is the list of TLS 1.3 cipher suites a
+	// client offers, in the order given. IDs this package does not implement
+	// are dropped. A nil list offers the default TLS 1.3 suites. It is a
+	// client-side field: servers ignore it.
+	CipherSuitesTLS13 []uint16
+
+	// SignatureSchemes, when non-nil, is the signature_algorithms list a
+	// client offers for the server's handshake signature, in the order given
+	// and without filtering. The client then also sends
+	// signature_algorithms_cert with its default list, so certificate
+	// acceptance is unchanged. A nil list offers the default. It is a
+	// client-side field: servers ignore it.
+	SignatureSchemes []SignatureScheme
+
 	// DynamicRecordSizingDisabled disables adaptive sizing of TLS records.
 	// When true, the largest possible TLS record size is always used. When
 	// false, the size of TLS records may be adjusted in an attempt to
@@ -949,6 +1128,10 @@ type Config struct {
 	// autoSessionTicketKeys is like sessionTicketKeys but is owned by the
 	// auto-rotation logic. See Config.ticketKeys.
 	autoSessionTicketKeys []ticketKey
+	// noFIPS140Restrictions disables the FIPS 140-3 TLS algorithm and certificate
+	// restrictions applied when GODEBUG=fips140=on is set. It does not override
+	// restrictions forced by importing crypto/tls/fipsonly.
+	noFIPS140Restrictions bool
 }
 
 // EncryptedClientHelloKey holds a private key that is associated
@@ -1051,6 +1234,7 @@ func (c *Config) Clone() *Config {
 		GetClientCertificate:                c.GetClientCertificate,
 		GetConfigForClient:                  c.GetConfigForClient,
 		GetEncryptedClientHelloKeys:         c.GetEncryptedClientHelloKeys,
+		UPKIRevocation:                      c.UPKIRevocation,
 		VerifyPeerCertificate:               c.VerifyPeerCertificate,
 		VerifyConnection:                    c.VerifyConnection,
 		RootCAs:                             c.RootCAs,
@@ -1069,6 +1253,8 @@ func (c *Config) Clone() *Config {
 		MinVersion:                          c.MinVersion,
 		MaxVersion:                          c.MaxVersion,
 		CurvePreferences:                    c.CurvePreferences,
+		CipherSuitesTLS13:                   c.CipherSuitesTLS13,
+		SignatureSchemes:                    c.SignatureSchemes,
 		DynamicRecordSizingDisabled:         c.DynamicRecordSizingDisabled,
 		Renegotiation:                       c.Renegotiation,
 		KeyLogWriter:                        c.KeyLogWriter,
@@ -1078,6 +1264,7 @@ func (c *Config) Clone() *Config {
 		Personality:                         c.Personality,
 		sessionTicketKeys:                   c.sessionTicketKeys,
 		autoSessionTicketKeys:               c.autoSessionTicketKeys,
+		noFIPS140Restrictions:               c.noFIPS140Restrictions,
 	}
 }
 
@@ -1223,6 +1410,15 @@ func (c *Config) time() time.Time {
 	return t()
 }
 
+// fips140Restrictions reports whether FIPS 140-3 TLS restrictions should be
+// enforced given a per-Config opt-out.
+func fips140Restrictions(noFIPS140Restrictions bool) bool {
+	if fips140tls.Forced() {
+		return true
+	}
+	return fips140tls.Required() && !noFIPS140Restrictions
+}
+
 func (c *Config) cipherSuites(aesGCMPreferred bool) []uint16 {
 	var cipherSuites []uint16
 	if c.CipherSuites == nil {
@@ -1238,12 +1434,28 @@ func (c *Config) cipherSuites(aesGCMPreferred bool) []uint16 {
 		// Personality.CipherSuitePreference, which is applied after this.
 		cipherSuites = append(cipherSuites, namedPersonalityCipherSuites(c.CipherSuites)...)
 	}
-	if fips140tls.Required() {
+	if fips140Restrictions(c.noFIPS140Restrictions) {
 		cipherSuites = slices.DeleteFunc(cipherSuites, func(id uint16) bool {
 			return !slices.Contains(allowedCipherSuitesFIPS, id)
 		})
 	}
 	return cipherSuites
+}
+
+// cipherSuitesTLS13 returns the implemented entries of c.CipherSuitesTLS13 in
+// the configured order, subject to FIPS 140-3 restrictions.
+func (c *Config) cipherSuitesTLS13() []uint16 {
+	var suites []uint16
+	for _, id := range c.CipherSuitesTLS13 {
+		if cipherSuiteTLS13ByID(id) == nil || slices.Contains(suites, id) {
+			continue
+		}
+		if fips140Restrictions(c.noFIPS140Restrictions) && !slices.Contains(allowedCipherSuitesTLS13FIPS, id) {
+			continue
+		}
+		suites = append(suites, id)
+	}
+	return suites
 }
 
 // supportedCipherSuites returns the supported TLS 1.0–1.2 cipher suites in an
@@ -1269,7 +1481,7 @@ const roleServer = false
 func (c *Config) supportedVersions(isClient, isQUIC bool) []uint16 {
 	versions := make([]uint16, 0, len(supportedVersions))
 	for _, v := range supportedVersions {
-		if fips140tls.Required() && !slices.Contains(allowedSupportedVersionsFIPS, v) {
+		if fips140Restrictions(c != nil && c.noFIPS140Restrictions) && !slices.Contains(allowedSupportedVersionsFIPS, v) {
 			continue
 		}
 		if (c == nil || c.MinVersion == 0) && v < VersionTLS12 {
@@ -1334,7 +1546,7 @@ func (c *Config) supportsCurve(version uint16, x CurveID) bool {
 			return false
 		}
 	}
-	if fips140tls.Required() && !slices.Contains(allowedCurvePreferencesFIPS, x) {
+	if fips140Restrictions(c != nil && c.noFIPS140Restrictions) && !slices.Contains(allowedCurvePreferencesFIPS, x) {
 		return false
 	}
 	if version < VersionTLS13 && isTLS13OnlyKeyExchange(x) {
@@ -1488,7 +1700,7 @@ func (chi *ClientHelloInfo) SupportsCertificate(c *Certificate) error {
 	// If the client sent the signature_algorithms extension, ensure it supports
 	// schemes we can use with this certificate and TLS version.
 	if len(chi.SignatureSchemes) > 0 {
-		if _, err := selectSignatureScheme(vers, c, chi.SignatureSchemes); err != nil {
+		if _, err := selectSignatureScheme(vers, c, chi.SignatureSchemes, fips140Restrictions(config.noFIPS140Restrictions)); err != nil {
 			return supportsRSAFallback(err)
 		}
 	}
@@ -1583,7 +1795,7 @@ func (chi *ClientHelloInfo) SupportsCertificate(c *Certificate) error {
 // the server that sent the CertificateRequest. Otherwise, it returns an error
 // describing the reason for the incompatibility.
 func (cri *CertificateRequestInfo) SupportsCertificate(c *Certificate) error {
-	if _, err := selectSignatureScheme(cri.Version, c, cri.SignatureSchemes); err != nil {
+	if _, err := selectSignatureScheme(cri.Version, c, cri.SignatureSchemes, fips140Restrictions(cri.noFIPS140Restrictions)); err != nil {
 		return err
 	}
 
@@ -1766,6 +1978,10 @@ func (c *lruSessionCache) Put(sessionKey string, cs *ClientSessionState) {
 		return
 	}
 
+	if cs == nil {
+		return
+	}
+
 	if c.q.Len() < c.capacity {
 		entry := &lruSessionCacheEntry{sessionKey, cs}
 		c.m[sessionKey] = c.q.PushFront(entry)
@@ -1806,18 +2022,23 @@ func unexpectedMessageError(wanted, got any) error {
 
 var testingOnlySupportedSignatureAlgorithms []SignatureScheme
 
-// supportedSignatureAlgorithms returns the supported signature algorithms for
-// the given range of TLS versions, to advertise in ClientHello and
-// CertificateRequest messages. An algorithm is included if it is enabled at any
-// version in the range.
-func supportedSignatureAlgorithms(minVers, maxVers uint16) []SignatureScheme {
+// supportedSignatureAlgorithms returns the signature algorithms supported in
+// handshake messages for the given range of TLS versions. An algorithm is
+// included if it is enabled at any version in the range.
+func supportedSignatureAlgorithms(minVers, maxVers uint16, fips140Restrictions bool) []SignatureScheme {
+	return enabledSignatureAlgorithms(minVers, maxVers, sigAlgHandshake, fips140Restrictions)
+}
+
+// enabledSignatureAlgorithms returns the signature algorithms enabled for the
+// given use at any TLS version in the range.
+func enabledSignatureAlgorithms(minVers, maxVers uint16, use sigAlgUse, fips140Restrictions bool) []SignatureScheme {
 	sigAlgs := defaultSupportedSignatureAlgorithms()
 	if testingOnlySupportedSignatureAlgorithms != nil {
 		sigAlgs = slices.Clone(testingOnlySupportedSignatureAlgorithms)
 	}
 	return slices.DeleteFunc(sigAlgs, func(s SignatureScheme) bool {
 		for v := minVers; v <= maxVers; v++ {
-			if !isDisabledSignatureAlgorithm(v, s, false) {
+			if !isDisabledSignatureAlgorithm(v, s, use, fips140Restrictions) {
 				return false
 			}
 		}
@@ -1825,15 +2046,34 @@ func supportedSignatureAlgorithms(minVers, maxVers uint16) []SignatureScheme {
 	})
 }
 
+// A sigAlgUse is a purpose a signature algorithm can be enabled for.
+type sigAlgUse int
+
+const (
+	// sigAlgHandshake is a signature in a handshake message.
+	sigAlgHandshake sigAlgUse = iota
+	// sigAlgCertificate is a signature in a certificate. Every algorithm
+	// enabled for handshake messages is also enabled for certificates.
+	sigAlgCertificate
+	// sigAlgLegacyCertificate is a signature in a certificate, as advertised
+	// in the signature_algorithms_cert extension if GODEBUG=tlssigalgscert=1.
+	sigAlgLegacyCertificate
+)
+
 var tlssha1 = godebug.New("tlssha1")
 
-func isDisabledSignatureAlgorithm(version uint16, s SignatureScheme, isCert bool) bool {
-	if fips140tls.Required() && !slices.Contains(allowedSignatureAlgorithmsFIPS, s) {
+func isDisabledSignatureAlgorithm(version uint16, s SignatureScheme, use sigAlgUse, fips140Restrictions bool) bool {
+	if fips140Restrictions && !slices.Contains(allowedSignatureAlgorithmsFIPS, s) {
 		return true
 	}
 
 	switch s {
 	case MLDSA44, MLDSA65, MLDSA87:
+		// Omit ML-DSA from signature_algorithms_cert to work around
+		// non-compliant middleboxes. See go.dev/issue/81199.
+		if use == sigAlgLegacyCertificate {
+			return true
+		}
 		// ML-DSA is not available in FIPS 140-3 module v1.0.0.
 		if fips140.Version() == "v1.0.0" {
 			return true
@@ -1844,14 +2084,24 @@ func isDisabledSignatureAlgorithm(version uint16, s SignatureScheme, isCert bool
 		}
 	}
 
-	// For the _cert extension we include all algorithms, including SHA-1 and
-	// PKCS#1 v1.5, because it's more likely that something on our side will be
-	// willing to accept a *-with-SHA1 certificate (e.g. with a custom
-	// VerifyConnection or by a direct match with the CertPool), than that the
-	// peer would have a better certificate but is just choosing not to send it.
-	// crypto/x509 will refuse to verify important SHA-1 signatures anyway.
-	if isCert {
+	// The signature_algorithms_cert extension, only sent if
+	// GODEBUG=tlssigalgscert=1 is set, lists every remaining algorithm at any
+	// TLS version, including SHA-1 and PKCS#1 v1.5, in case something on our
+	// side accepts such a certificate (e.g. a custom VerifyConnection or a
+	// direct match with the CertPool).
+	if use == sigAlgLegacyCertificate {
 		return false
+	}
+
+	// In certificates, PKCS#1 v1.5 with SHA-2 is enabled at any TLS version,
+	// since crypto/x509 verifies it. TLS 1.3 only bars it from handshake
+	// messages (RFC 9846, Section 4.3.3). Every other algorithm is enabled in
+	// certificates only where it is enabled in handshake messages.
+	if use == sigAlgCertificate {
+		sigType, sigHash, _ := typeAndHashFromSignatureScheme(s)
+		if sigType == signaturePKCS1v15 && sigHash != crypto.SHA1 {
+			return false
+		}
 	}
 
 	// TLS 1.3 removed support for PKCS#1 v1.5 and SHA-1 signatures,
@@ -1871,18 +2121,28 @@ func isDisabledSignatureAlgorithm(version uint16, s SignatureScheme, isCert bool
 	return false
 }
 
-// supportedSignatureAlgorithmsCert returns the supported algorithms for
-// signatures in certificates.
-func supportedSignatureAlgorithmsCert(minVers, maxVers uint16) []SignatureScheme {
-	sigAlgs := defaultSupportedSignatureAlgorithms()
-	return slices.DeleteFunc(sigAlgs, func(s SignatureScheme) bool {
-		for v := minVers; v <= maxVers; v++ {
-			if !isDisabledSignatureAlgorithm(v, s, true) {
-				return false
-			}
-		}
-		return true
-	})
+// tlssigalgscert=1 restores the pre-Go 1.28 behavior of sending a separate
+// signature_algorithms_cert extension.
+var tlssigalgscert = godebug.New("tlssigalgscert")
+
+// advertisedSignatureAlgorithms returns the contents of the
+// signature_algorithms and signature_algorithms_cert extensions to send in a
+// ClientHello or CertificateRequest for the given range of TLS versions. If
+// sigAlgsCert is nil, the signature_algorithms_cert extension is not sent.
+func advertisedSignatureAlgorithms(minVers, maxVers uint16, fips140Restrictions bool) (sigAlgs, sigAlgsCert []SignatureScheme) {
+	if tlssigalgscert.Value() == "1" {
+		tlssigalgscert.IncNonDefault()
+		return enabledSignatureAlgorithms(minVers, maxVers, sigAlgHandshake, fips140Restrictions),
+			enabledSignatureAlgorithms(minVers, maxVers, sigAlgLegacyCertificate, fips140Restrictions)
+	}
+
+	// Some middleboxes reject signature_algorithms_cert if it lists algorithms
+	// they don't recognize, such as ML-DSA, and leaving ML-DSA out would tell
+	// peers we don't accept certificates signed with it. Without the extension,
+	// signature_algorithms also applies to certificates (RFC 9846, Section
+	// 4.3.3), so it lists the certificate algorithms, which include the
+	// handshake ones. See go.dev/issue/81199.
+	return enabledSignatureAlgorithms(minVers, maxVers, sigAlgCertificate, fips140Restrictions), nil
 }
 
 func isSupportedSignatureAlgorithm(sigAlg SignatureScheme, supportedSignatureAlgorithms []SignatureScheme) bool {
@@ -1905,13 +2165,13 @@ func (e *CertificateVerificationError) Unwrap() error {
 }
 
 // fipsAllowedChains returns chains that are allowed to be used in a TLS connection
-// based on the current fips140tls enforcement setting.
+// based on fips140Restrictions.
 //
-// If fips140tls is not required, the chains are returned as-is with no processing.
+// If fips140Restrictions is false, the chains are returned as-is with no processing.
 // Otherwise, the returned chains are filtered to only those allowed by FIPS 140-3.
 // If this results in no chains it returns an error.
-func fipsAllowedChains(chains [][]*x509.Certificate) ([][]*x509.Certificate, error) {
-	if !fips140tls.Required() {
+func fipsAllowedChains(chains [][]*x509.Certificate, fips140Restrictions bool) ([][]*x509.Certificate, error) {
+	if !fips140Restrictions {
 		return chains, nil
 	}
 

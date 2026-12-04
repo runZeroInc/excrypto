@@ -6,10 +6,9 @@ package x509
 
 import (
 	"encoding"
+	"github.com/runZeroInc/excrypto/encoding/asn1"
 	"math"
 	"testing"
-
-	"github.com/runZeroInc/excrypto/encoding/asn1"
 )
 
 var oidTests = []struct {

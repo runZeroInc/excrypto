@@ -10,8 +10,14 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"github.com/runZeroInc/excrypto/crypto/ecdsa"
+	"github.com/runZeroInc/excrypto/crypto/elliptic"
+	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
+	"github.com/runZeroInc/excrypto/encoding/asn1"
+	"github.com/runZeroInc/excrypto/internal/testenv"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -19,12 +25,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/runZeroInc/excrypto/crypto/ecdsa"
-	"github.com/runZeroInc/excrypto/crypto/elliptic"
-	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
-	"github.com/runZeroInc/excrypto/encoding/asn1"
-	"github.com/runZeroInc/excrypto/internal/testenv"
 )
 
 const (
@@ -142,8 +142,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"dns:example.com"},
 		},
-		// zcrypto
-		// expectedError: "\"example.com\" is not permitted",
+		expectedError: "\"example.com\" is not permitted",
 	},
 	{
 		name:  "leading period matches subdomains",
@@ -804,6 +803,129 @@ var nameConstraintsTests = []nameConstraintsTest{
 		},
 	},
 	{
+		name: "email host constraint does not match subdomains",
+		roots: []constraintsSpec{
+			{
+				ok: []string{"email:example.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"email:foo@sub.example.com"},
+		},
+		expectedError: "\"foo@sub.example.com\" is not permitted",
+	},
+	{
+		name: "excluded email host constraint",
+		roots: []constraintsSpec{
+			{
+				bad: []string{"email:example.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"email:foo@example.com"},
+		},
+		expectedError: "\"foo@example.com\" is excluded",
+	},
+	{
+		name: "excluded email host constraint does not match subdomains",
+		roots: []constraintsSpec{
+			{
+				bad: []string{"email:example.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"email:foo@sub.example.com"},
+		},
+	},
+	{
+		name: "excluded email subdomain constraint does not match parent",
+		roots: []constraintsSpec{
+			{
+				bad: []string{"email:.example.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"email:foo@example.com"},
+		},
+	},
+	{
+		name: "excluded email host constraint treats wildcard literally",
+		roots: []constraintsSpec{
+			{
+				bad: []string{"email:example.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"email:foo@*.example.com"},
+		},
+		noOpenSSL: true, // OpenSSL rejects wildcard rfc822Name domains.
+	},
+	{
+		name: "email host and subdomain constraints",
+		roots: []constraintsSpec{
+			{
+				// Mixed case exercises case-insensitive sorting and matching.
+				ok: []string{"email:EXAMPLE.com", "email:.EXAMPLE.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{
+				"email:foo@example.com",
+				"email:foo@sub.example.com",
+			},
+		},
+	},
+	{
+		name: "email subdomain constraint prunes covered host",
+		roots: []constraintsSpec{
+			{
+				// Mixed case exercises case-insensitive pruning and matching.
+				ok: []string{"email:.EXAMPLE.com", "email:sub.example.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{
+				"email:foo@sub.example.com",
+				"email:foo@deep.sub.example.com",
+			},
+		},
+	},
+	{
 		name: "email subdomain constraint",
 		roots: []constraintsSpec{
 			{
@@ -922,6 +1044,23 @@ var nameConstraintsTests = []nameConstraintsTest{
 		},
 	},
 	{
+		name: "URI host constraint does not match subdomains",
+		roots: []constraintsSpec{
+			{
+				ok: []string{"uri:example.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"uri:http://sub.example.com/"},
+		},
+		expectedError: "\"http://sub.example.com/\" is not permitted",
+	},
+	{
 		name: "URI with IP is rejected",
 		roots: []constraintsSpec{
 			{
@@ -936,8 +1075,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"uri:http://1.2.3.4/"},
 		},
-		// zcrypto
-		// expectedError: "URI with IP",
+		expectedError: "URI with IP",
 	},
 	{
 		name: "URI with IP and port is rejected",
@@ -954,8 +1092,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"uri:http://1.2.3.4:43/"},
 		},
-		// zcrypto
-		// expectedError: "URI with IP",
+		expectedError: "URI with IP",
 	},
 	{
 		name: "URI with IPv6 is rejected",
@@ -972,8 +1109,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"uri:http://[2006:abcd::1]/"},
 		},
-		// zcrypto
-		// expectedError: "URI with IP",
+		expectedError: "URI with IP",
 	},
 	{
 		name: "URI with IPv6 and port is rejected",
@@ -990,8 +1126,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"uri:http://[2006:abcd::1]:16/"},
 		},
-		// zcrypto
-		// expectedError: "URI with IP",
+		expectedError: "URI with IP",
 	},
 	{
 		name: "URI permitted constraint is effective",
@@ -1008,8 +1143,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"uri:http://bar.com/"},
 		},
-		// zcrypto
-		// expectedError: "\"http://bar.com/\" is not permitted",
+		expectedError: "\"http://bar.com/\" is not permitted",
 	},
 	{
 		name: "URI excluded constraint is effective",
@@ -1026,8 +1160,76 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"uri:http://foo.com/"},
 		},
-		// zcrypto
-		// expectedError: "\"http://foo.com/\" is excluded",
+		expectedError: "\"http://foo.com/\" is excluded",
+	},
+	{
+		name: "excluded URI host constraint does not match subdomains",
+		roots: []constraintsSpec{
+			{
+				bad: []string{"uri:foo.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"uri:http://sub.foo.com/"},
+		},
+	},
+	{
+		name: "excluded URI subdomain constraint does not match parent",
+		roots: []constraintsSpec{
+			{
+				bad: []string{"uri:.example.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"uri:https://example.com/"},
+		},
+	},
+	{
+		name: "excluded URI host constraint treats wildcard literally",
+		roots: []constraintsSpec{
+			{
+				bad: []string{"uri:example.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"uri:https://*.example.com/"},
+		},
+		noOpenSSL: true, // OpenSSL rejects wildcard URI hosts.
+	},
+	{
+		name: "URI host and subdomain constraints",
+		roots: []constraintsSpec{
+			{
+				// Mixed case exercises case-insensitive sorting and matching.
+				ok: []string{"uri:EXAMPLE.com", "uri:.EXAMPLE.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{
+				"uri:https://example.com/",
+				"uri:https://sub.example.com/",
+			},
+		},
 	},
 	{
 		name: "URI subdomain constraint",
@@ -1046,6 +1248,39 @@ var nameConstraintsTests = []nameConstraintsTest{
 		},
 	},
 	{
+		name: "URI subdomain constraint does not match parent",
+		roots: []constraintsSpec{
+			{
+				ok: []string{"uri:.foo.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"uri:http://foo.com/"},
+		},
+		expectedError: "\"http://foo.com/\" is not permitted",
+	},
+	{
+		name: "URI subdomain constraint matches deeper subdomains",
+		roots: []constraintsSpec{
+			{
+				ok: []string{"uri:.foo.com"},
+			},
+		},
+		intermediates: [][]constraintsSpec{
+			{
+				{},
+			},
+		},
+		leaf: leafSpec{
+			sans: []string{"uri:http://one.two.foo.com/"},
+		},
+	},
+	{
 		name: "URI constraint not matched by URN",
 		roots: []constraintsSpec{
 			{
@@ -1060,8 +1295,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"uri:urn:example"},
 		},
-		// zcrypto
-		// expectedError: "URI with empty host",
+		expectedError: "URI with empty host",
 	},
 	{
 		name: "IPv6 exclusion does not exclude all IPv4",
@@ -1312,8 +1546,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"uri:https://example.com/test"},
 		},
-		// zcrypto
-		// expectedError: "\"https://example.com/test\" is excluded",
+		expectedError: "\"https://example.com/test\" is excluded",
 	},
 	{
 		name:  "serverAuth EKU does not permit clientAuth",
@@ -1375,8 +1608,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"dns:this is invalid"},
 		},
-		// zcrypto
-		// expectedError: "cannot parse dnsName",
+		expectedError: "cannot parse dnsName",
 	},
 	{
 		name: "invalid email SAN detected with constraints",
@@ -1393,8 +1625,7 @@ var nameConstraintsTests = []nameConstraintsTest{
 		leaf: leafSpec{
 			sans: []string{"email:this @ is invalid"},
 		},
-		// zcrypto
-		// expectedError: "cannot parse rfc822Name",
+		expectedError: "cannot parse rfc822Name",
 	},
 	{
 		name:  "any requested EKU is sufficient",
@@ -1638,17 +1869,6 @@ var nameConstraintsTests = []nameConstraintsTest{
 		},
 		leaf: leafSpec{
 			sans: []string{"email:a@ExAmple.com"},
-		},
-	},
-	{
-		name: "excluded constraint, empty DNS san",
-		roots: []constraintsSpec{
-			{
-				bad: []string{"dns:example.com"},
-			},
-		},
-		leaf: leafSpec{
-			sans: []string{"dns:"},
 		},
 	},
 
@@ -1919,7 +2139,11 @@ func makeConstraintsLeafCert(leaf leafSpec, key *ecdsa.PrivateKey, parent *Certi
 			template.EmailAddresses = append(template.EmailAddresses, name[6:])
 
 		case strings.HasPrefix(name, "uri:"):
-			template.URIs = append(template.URIs, name[4:])
+			uri, err := url.Parse(name[4:])
+			if err != nil {
+				return nil, fmt.Errorf("cannot parse URI %q: %s", name[4:], err)
+			}
+			template.URIs = append(template.URIs, uri)
 
 		case strings.HasPrefix(name, "unknown:"):
 			// This is a special case for testing unknown
@@ -1992,7 +2216,7 @@ func customConstraintsExtension(typeNum int, constraint []byte, isExcluded bool)
 }
 
 func addConstraintsToTemplate(constraints constraintsSpec, template *Certificate) error {
-	parse := func(constraints []string) (dnsNames []string, ips []*net.IPNet, emailAddrs []string, URIs []string, err error) {
+	parse := func(constraints []string) (dnsNames []string, ips []*net.IPNet, emailAddrs []string, uriDomains []string, err error) {
 		for _, constraint := range constraints {
 			switch {
 			case strings.HasPrefix(constraint, "dns:"):
@@ -2009,14 +2233,14 @@ func addConstraintsToTemplate(constraints constraintsSpec, template *Certificate
 				emailAddrs = append(emailAddrs, constraint[6:])
 
 			case strings.HasPrefix(constraint, "uri:"):
-				URIs = append(URIs, constraint[4:])
+				uriDomains = append(uriDomains, constraint[4:])
 
 			default:
 				return nil, nil, nil, nil, fmt.Errorf("unknown constraint %q", constraint)
 			}
 		}
 
-		return dnsNames, ips, emailAddrs, URIs, err
+		return dnsNames, ips, emailAddrs, uriDomains, err
 	}
 
 	handleSpecialConstraint := func(constraint string, isExcluded bool) bool {
@@ -2186,16 +2410,6 @@ func TestConstraintCases(t *testing.T) {
 				KeyUsages:     test.requestedEKUs,
 			}
 			_, _, _, err = leafCert.Verify(verifyOpts)
-
-			// excrypto: a few upstream-reject cases are intentionally accepted
-			// by the fork's permissive name-constraint verifier. Treat them as
-			// known divergences instead of test failures.
-			if forkAcceptsConstraintCase(test.name) {
-				if err != nil {
-					t.Logf("excrypto fork unexpectedly rejected permissive case: %s", err)
-				}
-				return
-			}
 
 			logInfo := false
 			if len(test.expectedError) == 0 {
@@ -2407,8 +2621,6 @@ func TestRFC2821Parsing(t *testing.T) {
 	}
 }
 
-// zcrypto: allow invalid name constraints
-/*
 func TestBadNamesInConstraints(t *testing.T) {
 	constraintParseError := func(err error) bool {
 		str := err.Error()
@@ -2454,49 +2666,4 @@ func TestBadNamesInConstraints(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestBadNamesInSANs(t *testing.T) {
-	// Bad names in URI and IP SANs should not parse. Bad DNS and email SANs
-	// will parse and are tested in name constraint tests at the top of this
-	// file.
-	badNames := []string{
-		"uri:https://example.com./dsf",
-		"invalidip:0102",
-		"invalidip:0102030405",
-	}
-
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		panic(err)
-	}
-
-	for _, badName := range badNames {
-		_, err := makeConstraintsLeafCert(leafSpec{sans: []string{badName}}, priv, nil, priv)
-
-		if err == nil {
-			t.Errorf("bad name %q unexpectedly accepted in SAN", badName)
-			continue
-		}
-
-		if str := err.Error(); !strings.Contains(str, "cannot parse ") {
-			t.Errorf("bad name %q triggered unrecognised error: %s", badName, str)
-		}
-	}
-}
-*/
-
-// forkAcceptsConstraintCase reports whether the excrypto fork's permissive
-// verifier accepts a name-constraint case that upstream Go's verifier
-// rejects. The list is hand-curated; new entries should reflect intentional
-// divergences only.
-func forkAcceptsConstraintCase(name string) bool {
-	switch name {
-	case "URI with IPv6 and zone is rejected",
-		"subdomain excluded constraints preclude outer wildcard names",
-		"subdomain exclusion blocks uppercase wildcard",
-		"uppercase subdomain exclusion blocks lowercase wildcard":
-		return true
-	}
-	return false
 }

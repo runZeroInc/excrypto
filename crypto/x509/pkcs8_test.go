@@ -7,15 +7,14 @@ package x509
 import (
 	"bytes"
 	"encoding/hex"
-	"reflect"
-	"strings"
-	"testing"
-
 	"github.com/runZeroInc/excrypto/crypto/ecdh"
 	"github.com/runZeroInc/excrypto/crypto/ecdsa"
 	"github.com/runZeroInc/excrypto/crypto/ed25519"
 	"github.com/runZeroInc/excrypto/crypto/elliptic"
 	"github.com/runZeroInc/excrypto/crypto/rsa"
+	"reflect"
+	"strings"
+	"testing"
 )
 
 // Generated using:

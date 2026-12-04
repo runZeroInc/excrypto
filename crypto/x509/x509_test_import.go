@@ -12,12 +12,11 @@ package main
 import (
 	"crypto/rand"
 	"encoding/pem"
+	"github.com/runZeroInc/excrypto/crypto/x509"
+	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
 	"math/big"
 	"strings"
 	"time"
-
-	"github.com/runZeroInc/excrypto/crypto/x509"
-	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
 )
 
 func main() {

@@ -469,6 +469,7 @@ func (c *Conn) clientHandshake() error {
 		return unexpectedMessageError(serverHello, msg)
 	}
 	c.handshakeLog.ServerHello = serverHello.MakeLog()
+	c.serverExtensions = legacyServerExtensions(serverHello)
 
 	if serverHello.heartbeatEnabled {
 		c.heartbeat = true
@@ -602,7 +603,7 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 		invalidCert := false
 		var invalidCertErr error
 		for i, asn1Data := range certMsg.certificates {
-			cert, err := x509.ParseCertificate(asn1Data)
+			cert, err := x509.ParseCertificateLegacy(asn1Data)
 			if err != nil {
 				invalidCert = true
 				invalidCertErr = err
@@ -715,6 +716,8 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 			c.sendAlert(alertUnexpectedMessage)
 			return err
 		}
+		c.kexAlgorithm, c.kexCurveID, c.kexPrimeBits = keyAgreementInfo(keyAgreement)
+		c.peerSignatureScheme = keyAgreementSignatureScheme(keyAgreement)
 
 		msg, err = c.readHandshake()
 		if err != nil {
@@ -779,7 +782,7 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 				// parse the certificate if this isn't the leaf
 				// node, or if chain.Leaf was nil
 				if j != 0 || x509Cert == nil {
-					if x509Cert, err = x509.ParseCertificate(cert); err != nil {
+					if x509Cert, err = x509.ParseCertificateLegacy(cert); err != nil {
 						c.sendAlert(alertInternalError)
 						return errors.New("tls: failed to parse client certificate #" + strconv.Itoa(i) + ": " + err.Error())
 					}

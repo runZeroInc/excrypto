@@ -371,6 +371,7 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 		hs.finishedHash.Write(skx.marshal())
 		c.writeRecord(recordTypeHandshake, skx.marshal())
 		c.handshakeLog.ServerKeyExchange = skx.MakeLog(keyAgreement)
+		c.kexAlgorithm, c.kexCurveID, c.kexPrimeBits = keyAgreementInfo(keyAgreement)
 	}
 
 	if c.config.ClientAuth >= RequestClientCert {
@@ -501,6 +502,7 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 				signatureAndHash.Signature = signatureRSA
 			}
 		}
+		c.peerSignatureScheme = legacySignatureScheme(signatureAndHash)
 
 		switch key := pub.(type) {
 		case *ecdsa.PublicKey:
@@ -670,7 +672,7 @@ func (hs *serverHandshakeState) processCertsFromClient(certificates [][]byte) (c
 	certs := make([]*x509.Certificate, len(certificates))
 	var err error
 	for i, asn1Data := range certificates {
-		if certs[i], err = x509.ParseCertificate(asn1Data); err != nil {
+		if certs[i], err = x509.ParseCertificateLegacy(asn1Data); err != nil {
 			c.sendAlert(alertBadCertificate)
 			return nil, errors.New("tls: failed to parse client certificate: " + err.Error())
 		}
