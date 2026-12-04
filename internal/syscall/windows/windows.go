@@ -17,9 +17,24 @@ var (
 	modbcryptprimitives = syscall.NewLazyDLL("bcryptprimitives.dll")
 	modkernel32         = syscall.NewLazyDLL("kernel32.dll")
 
-	procProcessPrng             = modbcryptprimitives.NewProc("ProcessPrng")
-	procQueryPerformanceCounter = modkernel32.NewProc("QueryPerformanceCounter")
+	procProcessPrng               = modbcryptprimitives.NewProc("ProcessPrng")
+	procQueryPerformanceCounter   = modkernel32.NewProc("QueryPerformanceCounter")
+	procIsProcessorFeaturePresent = modkernel32.NewProc("IsProcessorFeaturePresent")
 )
+
+const (
+	PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE  = 30
+	PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE   = 33
+	PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE = 34
+	PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE       = 64
+	PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE     = 65
+)
+
+// IsProcessorFeaturePresent reports whether a Windows processor feature is available.
+func IsProcessorFeaturePresent(feature uint32) bool {
+	r1, _, _ := syscall.SyscallN(procIsProcessorFeaturePresent.Addr(), uintptr(feature))
+	return r1 != 0
+}
 
 // ProcessPrng fills b with cryptographically random bytes from the Windows
 // per-process PRNG.
