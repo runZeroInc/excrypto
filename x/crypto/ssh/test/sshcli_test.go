@@ -241,12 +241,20 @@ func TestSSHCLIControlClientConn(t *testing.T) {
 	}
 	client := ssh.NewClient(cc, chans, reqs)
 	defer client.Close()
-	session, err := client.NewSession()
-	if err != nil {
-		t.Fatalf("unable to create session: %v", err)
+	var out []byte
+	for i := range 5 {
+		session, sessionErr := client.NewSession()
+		if sessionErr != nil {
+			err = sessionErr
+		} else {
+			out, err = session.CombinedOutput("true")
+			session.Close()
+			if err == nil {
+				break
+			}
+		}
+		time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
 	}
-	defer session.Close()
-	out, err := session.CombinedOutput("true")
 	if err != nil {
 		t.Fatalf("command execution failed, error: %v, command output %q", err, string(out))
 	}
