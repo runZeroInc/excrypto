@@ -1810,6 +1810,7 @@ func (c *Conn) connectionStateLocked() ConnectionState {
 	state.NegotiatedProtocolIsMutual = true
 	state.ServerName = c.serverName
 	state.CipherSuite = c.cipherSuite
+	state.KeyExchange = keyExchangeInfo(c.vers, c.cipherSuite, c.curveID, c.didResume, c.peerCertificates, c.localCertificate)
 	state.PeerCertificates = c.peerCertificates
 	state.LocalCertificate = c.localCertificate
 	state.ClientCertificateRequested = c.ClientCertificateRequested

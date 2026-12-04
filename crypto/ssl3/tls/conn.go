@@ -1102,6 +1102,7 @@ func (c *Conn) ConnectionState() ConnectionState {
 		state.DidResume = c.didResume
 		state.NegotiatedProtocolIsMutual = !c.clientProtocolFallback
 		state.CipherSuite = c.cipherSuite
+		state.KeyExchange = legacyKeyExchangeInfo(c.vers, c.cipherSuite, c.peerCertificates)
 		state.PeerCertificates = c.peerCertificates
 		state.VerifiedChains = c.verifiedChains
 		state.ServerName = c.serverName
@@ -1125,6 +1126,7 @@ func (c *Conn) ConnectionStateZTLS() utls.ConnectionState {
 		state.NegotiatedProtocol = c.clientProtocol
 		state.DidResume = c.didResume
 		state.CipherSuite = c.cipherSuite
+		state.KeyExchange = legacyKeyExchangeInfo(c.vers, c.cipherSuite, c.peerCertificates)
 		state.PeerCertificates = c.peerCertificates
 		for _, certs := range c.verifiedChains {
 			state.VerifiedChains = append(state.VerifiedChains, certs)

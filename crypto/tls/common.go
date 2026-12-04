@@ -178,6 +178,72 @@ func isPQKeyExchange(curve CurveID) bool {
 	}
 }
 
+// keyExchangeInfo returns a normalized description of the negotiated key
+// exchange. It is used while assembling ConnectionState.
+func keyExchangeInfo(version uint16, cipherSuiteID uint16, curve CurveID, didResume bool, peerCertificates []*x509.Certificate, localCertificate [][]byte) KeyExchangeInfo {
+	info := KeyExchangeInfo{Curve: curve}
+
+	switch curve {
+	case CurveP256:
+		info.CurveName, info.ParameterSize = "P-256", 256
+	case CurveP384:
+		info.CurveName, info.ParameterSize = "P-384", 384
+	case CurveP521:
+		info.CurveName, info.ParameterSize = "P-521", 521
+	case X25519:
+		info.CurveName, info.ParameterSize = "X25519", 255
+	case X25519MLKEM768:
+		info.CurveName, info.ParameterSize = "X25519ML-KEM-768", 768
+	case SecP256r1MLKEM768:
+		info.CurveName, info.ParameterSize = "P-256ML-KEM-768", 768
+	case SecP384r1MLKEM1024:
+		info.CurveName, info.ParameterSize = "P-384ML-KEM-1024", 1024
+	case MLKEM1024:
+		info.CurveName, info.ParameterSize = "ML-KEM-1024", 1024
+	case ffdhe2048Group:
+		info.CurveName, info.ParameterSize = "FFDHE-2048", 2048
+	default:
+		if curve != 0 {
+			info.CurveName = curve.String()
+		}
+	}
+
+	if version == VersionTLS13 {
+		if curve == ffdhe2048Group {
+			info.Algorithm = "DHE"
+		} else if curve != 0 {
+			info.Algorithm = "ECDHE"
+		} else if didResume {
+			info.Algorithm = "PSK"
+		}
+		return info
+	}
+
+	suite := cipherSuiteByID(cipherSuiteID)
+	if suite != nil && suite.flags&suiteECDHE != 0 {
+		info.Algorithm = "ECDHE"
+		return info
+	}
+	if suite != nil {
+		info.Algorithm = "RSA"
+	}
+
+	var publicKey *rsa.PublicKey
+	if len(peerCertificates) != 0 {
+		publicKey, _ = peerCertificates[0].PublicKey.(*rsa.PublicKey)
+	}
+	if publicKey == nil && len(localCertificate) != 0 {
+		if cert, err := x509.ParseCertificate(localCertificate[0]); err == nil {
+			publicKey, _ = cert.PublicKey.(*rsa.PublicKey)
+		}
+	}
+	if publicKey != nil {
+		info.ParameterSize = publicKey.N.BitLen()
+	}
+
+	return info
+}
+
 // TLS 1.3 Key Share. See RFC 8446, Section 4.2.8.
 type keyShare struct {
 	group CurveID
@@ -250,6 +316,25 @@ const (
 // include downgrade canaries even if it's using its highers supported version.
 var testingOnlyForceDowngradeCanary bool
 
+// KeyExchangeInfo describes the negotiated TLS key exchange.
+type KeyExchangeInfo struct {
+	// Algorithm is the key exchange algorithm, such as "ECDHE", "RSA", "DHE",
+	// or "PSK".
+	Algorithm string
+
+	// Curve is the negotiated named group. It is zero when the key exchange
+	// does not use a named group.
+	Curve CurveID
+
+	// CurveName is a human-readable name for the negotiated named group,
+	// such as "P-384", "X25519", or "ML-KEM-1024".
+	CurveName string
+
+	// ParameterSize is the size of the negotiated key exchange parameter in
+	// bits. For RSA key transport this is the RSA modulus size.
+	ParameterSize int
+}
+
 // ConnectionState records basic TLS details about the connection.
 type ConnectionState struct {
 	// ClientCertificateRequested is set by an excrypto-aware server when it
@@ -275,6 +360,10 @@ type ConnectionState struct {
 	// CipherSuite is the cipher suite negotiated for the connection (e.g.
 	// TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_AES_128_GCM_SHA256).
 	CipherSuite uint16
+
+	// KeyExchange describes the negotiated key exchange mechanism and
+	// parameter size. It is populated after the handshake completes.
+	KeyExchange KeyExchangeInfo
 
 	// CurveID is the key exchange mechanism used for the connection. The name
 	// refers to elliptic curves for legacy reasons, see [CurveID]. If a legacy

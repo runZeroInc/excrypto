@@ -7,8 +7,12 @@ package tls
 import (
 	"bytes"
 	"io"
+	"math/big"
 	"net"
 	"testing"
+
+	"github.com/runZeroInc/excrypto/crypto/rsa"
+	"github.com/runZeroInc/excrypto/crypto/x509"
 )
 
 func TestRoundUp(t *testing.T) {
@@ -18,6 +22,42 @@ func TestRoundUp(t *testing.T) {
 		roundUp(16, 16) != 16 ||
 		roundUp(17, 16) != 32 {
 		t.Error("roundUp broken")
+	}
+}
+
+func TestKeyExchangeInfo(t *testing.T) {
+	tests := []struct {
+		name          string
+		version       uint16
+		cipherSuite   uint16
+		curve         CurveID
+		resumed       bool
+		wantAlgorithm string
+		wantCurveName string
+		wantSize      int
+	}{
+		{"ECDHE P-384", VersionTLS12, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, CurveP384, false, "ECDHE", "P-384", 384},
+		{"TLS 1.3 X25519", VersionTLS13, TLS_AES_128_GCM_SHA256, X25519, false, "ECDHE", "X25519", 255},
+		{"TLS 1.3 ML-KEM", VersionTLS13, TLS_AES_128_GCM_SHA256, SecP384r1MLKEM1024, false, "ECDHE", "P-384ML-KEM-1024", 1024},
+		{"TLS 1.3 PSK", VersionTLS13, TLS_AES_128_GCM_SHA256, 0, true, "PSK", "", 0},
+		{"FFDHE", VersionTLS13, TLS_AES_128_GCM_SHA256, ffdhe2048Group, false, "DHE", "FFDHE-2048", 2048},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			info := keyExchangeInfo(test.version, test.cipherSuite, test.curve, test.resumed, nil, nil)
+			if info.Algorithm != test.wantAlgorithm || info.CurveName != test.wantCurveName || info.ParameterSize != test.wantSize {
+				t.Fatalf("keyExchangeInfo() = %+v, want algorithm=%q curve=%q size=%d",
+					info, test.wantAlgorithm, test.wantCurveName, test.wantSize)
+			}
+		})
+	}
+
+	rsaKey := &rsa.PublicKey{N: new(big.Int).Lsh(big.NewInt(1), 3071), E: big.NewInt(65537)}
+	info := keyExchangeInfo(VersionTLS12, TLS_RSA_WITH_AES_128_GCM_SHA256, 0, false,
+		[]*x509.Certificate{{PublicKey: rsaKey}}, nil)
+	if info.Algorithm != "RSA" || info.ParameterSize != 3072 {
+		t.Fatalf("RSA key exchange info = %+v, want RSA 3072-bit", info)
 	}
 }
 

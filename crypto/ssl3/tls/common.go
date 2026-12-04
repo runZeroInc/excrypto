@@ -20,14 +20,12 @@ import (
 	rtls "crypto/tls"
 
 	"github.com/runZeroInc/excrypto/crypto"
+	"github.com/runZeroInc/excrypto/crypto/rsa"
 
 	"crypto/rand"
 
 	"github.com/runZeroInc/excrypto/crypto/sha512"
 	utls "github.com/runZeroInc/excrypto/crypto/tls"
-
-	"github.com/runZeroInc/excrypto/crypto/rsa"
-
 	"github.com/runZeroInc/excrypto/crypto/x509"
 )
 
@@ -280,6 +278,8 @@ type ConnectionState struct {
 	HandshakeComplete          bool                           // TLS handshake is complete
 	DidResume                  bool                           // connection resumes a previous TLS connection
 	CipherSuite                uint16                         // cipher suite in use (TLS_RSA_WITH_RC4_128_SHA, ...)
+	CurveID                    CurveID                        // negotiated key exchange named group
+	KeyExchange                utls.KeyExchangeInfo           // negotiated key exchange mechanism and parameter size
 	NegotiatedProtocol         string                         // negotiated next protocol (from Config.NextProtos)
 	NegotiatedProtocolIsMutual bool                           // negotiated protocol was advertised by server
 	ServerName                 string                         // server name requested by client, if any (server side only)
@@ -287,6 +287,22 @@ type ConnectionState struct {
 	VerifiedChains             []x509.CertificateChain        // verified chains built from PeerCertificates
 	ClientCertificateRequested bool                           // indicates that the server has requested a certificate
 	ClientCertificateRequest   *utls.ClientCertificateRequest // the client certificate request details
+}
+
+func legacyKeyExchangeInfo(_ uint16, cipherSuite uint16, peerCertificates []*x509.Certificate) utls.KeyExchangeInfo {
+	info := utls.KeyExchangeInfo{}
+	name := nameForSuite(cipherSuite)
+	if strings.Contains(name, "_ECDHE_") {
+		info.Algorithm = "ECDHE"
+	} else if strings.Contains(name, "_RSA_WITH_") {
+		info.Algorithm = "RSA"
+	}
+	if info.Algorithm == "RSA" && len(peerCertificates) != 0 {
+		if publicKey, ok := peerCertificates[0].PublicKey.(*rsa.PublicKey); ok {
+			info.ParameterSize = publicKey.N.BitLen()
+		}
+	}
+	return info
 }
 
 // ConnectionStateFromStdlibTLS returns a zcrypto/tls.Connection state from a crypto/tls.ConnectionState
@@ -322,6 +338,7 @@ func ConnectionStateFromStdlibTLS(tlsState rtls.ConnectionState) *ConnectionStat
 		}
 		state.VerifiedChains = append(state.VerifiedChains, chainCopy)
 	}
+	state.KeyExchange = legacyKeyExchangeInfo(tlsState.Version, tlsState.CipherSuite, state.PeerCertificates)
 	return state
 }
 
