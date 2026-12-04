@@ -469,6 +469,7 @@ func (c *Conn) clientHandshake() error {
 		return unexpectedMessageError(serverHello, msg)
 	}
 	c.handshakeLog.ServerHello = serverHello.MakeLog()
+	c.serverExtensions = legacyServerExtensions(serverHello)
 
 	if serverHello.heartbeatEnabled {
 		c.heartbeat = true
@@ -716,6 +717,7 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 			return err
 		}
 		c.kexAlgorithm, c.kexCurveID, c.kexPrimeBits = keyAgreementInfo(keyAgreement)
+		c.peerSignatureScheme = keyAgreementSignatureScheme(keyAgreement)
 
 		msg, err = c.readHandshake()
 		if err != nil {

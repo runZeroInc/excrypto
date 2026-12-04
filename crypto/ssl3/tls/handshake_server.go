@@ -502,6 +502,7 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 				signatureAndHash.Signature = signatureRSA
 			}
 		}
+		c.peerSignatureScheme = legacySignatureScheme(signatureAndHash)
 
 		switch key := pub.(type) {
 		case *ecdsa.PublicKey:

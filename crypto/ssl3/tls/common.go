@@ -280,6 +280,8 @@ type ConnectionState struct {
 	CipherSuite                uint16                         // cipher suite in use (TLS_RSA_WITH_RC4_128_SHA, ...)
 	CurveID                    CurveID                        // negotiated key exchange named group
 	KeyExchange                utls.KeyExchangeInfo           // negotiated key exchange mechanism and parameter size
+	PeerSignatureScheme        utls.SignatureScheme           // peer signature scheme used for the handshake
+	ServerExtensions           utls.ServerExtensionsInfo      // server-sent extension codes
 	NegotiatedProtocol         string                         // negotiated next protocol (from Config.NextProtos)
 	NegotiatedProtocolIsMutual bool                           // negotiated protocol was advertised by server
 	ServerName                 string                         // server name requested by client, if any (server side only)
@@ -317,6 +319,130 @@ func legacyKeyExchangeInfo(version, cipherSuite uint16, peerCertificates []*x509
 			if publicKey, ok := peerCertificates[0].PublicKey.(*rsa.PublicKey); ok {
 				info.ParameterSize = publicKey.N.BitLen()
 			}
+		}
+	}
+	return info
+}
+
+// legacySignatureScheme maps a TLS 1.2 SignatureAndHashAlgorithm pair to the
+// corresponding crypto/tls SignatureScheme.
+func legacySignatureScheme(sigAndHash SigAndHash) utls.SignatureScheme {
+	switch sigAndHash.Signature {
+	case signatureRSA:
+		switch sigAndHash.Hash {
+		case hashSHA1:
+			return utls.PKCS1WithSHA1
+		case hashSHA256:
+			return utls.PKCS1WithSHA256
+		case hashSHA384:
+			return utls.PKCS1WithSHA384
+		case hashSHA512:
+			return utls.PKCS1WithSHA512
+		}
+	case signatureECDSA:
+		switch sigAndHash.Hash {
+		case hashSHA1:
+			return utls.ECDSAWithSHA1
+		case hashSHA256:
+			return utls.ECDSAWithP256AndSHA256
+		case hashSHA384:
+			return utls.ECDSAWithP384AndSHA384
+		case hashSHA512:
+			return utls.ECDSAWithP521AndSHA512
+		}
+	}
+	return 0
+}
+
+// keyAgreementSignatureScheme returns the signature scheme used to sign a
+// ServerKeyExchange, if the legacy handshake used an explicit TLS 1.2 scheme.
+func keyAgreementSignatureScheme(ka keyAgreement) utls.SignatureScheme {
+	switch ka := ka.(type) {
+	case *ecdheKeyAgreement:
+		if signed, ok := ka.auth.(*signedKeyAgreement); ok && signed.version >= VersionTLS12 {
+			return legacySignatureScheme(signed.sh)
+		}
+	case *dheKeyAgreement:
+		if signed, ok := ka.auth.(*signedKeyAgreement); ok && signed.version >= VersionTLS12 {
+			return legacySignatureScheme(signed.sh)
+		}
+	}
+	return 0
+}
+
+// legacyServerExtensions parses the ServerHello extension IDs in wire order.
+func legacyServerExtensions(serverHello *serverHelloMsg) utls.ServerExtensionsInfo {
+	info := utls.ServerExtensionsInfo{}
+	if serverHello == nil {
+		return info
+	}
+	raw := serverHello.raw
+	if len(raw) >= 4 {
+		p := 4
+		if len(raw) < p+34 {
+			return info
+		}
+		p = 4 + 2 + 32
+		if p >= len(raw) {
+			return info
+		}
+		p += 1 + int(raw[p])
+		if p+3 > len(raw) {
+			return info
+		}
+		p += 3 // cipher suite and compression method
+		if p+2 > len(raw) {
+			return info
+		}
+		extensionLen := int(raw[p])<<8 | int(raw[p+1])
+		p += 2
+		end := p + extensionLen
+		if end > len(raw) {
+			end = len(raw)
+		}
+		for p+4 <= end {
+			id := uint16(raw[p])<<8 | uint16(raw[p+1])
+			length := int(raw[p+2])<<8 | int(raw[p+3])
+			p += 4
+			info.ServerHello = append(info.ServerHello, id)
+			p += length
+		}
+	}
+	appendUnique := func(id uint16) {
+		for _, existing := range info.ServerHello {
+			if existing == id {
+				return
+			}
+		}
+		info.ServerHello = append(info.ServerHello, id)
+	}
+	if len(info.ServerHello) == 0 {
+		if serverHello.nextProtoNeg {
+			appendUnique(extensionNextProtoNeg)
+		}
+		if serverHello.ocspStapling {
+			appendUnique(extensionStatusRequest)
+		}
+		if serverHello.ticketSupported {
+			appendUnique(extensionSessionTicket)
+		}
+		if serverHello.secureRenegotiation {
+			appendUnique(extensionRenegotiationInfo)
+		}
+		if serverHello.alpnProtocol != "" {
+			appendUnique(extensionALPN)
+		}
+		if serverHello.heartbeatEnabled {
+			appendUnique(extensionHeartbeat)
+		}
+		if serverHello.extendedRandomEnabled {
+			appendUnique(extensionExtendedRandom)
+		}
+		if serverHello.extendedMasterSecret {
+			appendUnique(extensionExtendedMasterSecret)
+		}
+		if len(serverHello.scts) > 0 {
+			appendUnique(extensionSCT)
 		}
 	}
 	return info
