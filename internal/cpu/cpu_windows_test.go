@@ -5,8 +5,8 @@
 package cpu_test
 
 import (
-	"internal/cpu"
-	"internal/syscall/windows"
+	"github.com/runZeroInc/excrypto/internal/cpu"
+	"github.com/runZeroInc/excrypto/internal/syscall/windows"
 	"runtime"
 	"testing"
 )

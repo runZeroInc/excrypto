@@ -7,7 +7,7 @@
 package cpu_test
 
 import (
-	"internal/cpu"
+	"github.com/runZeroInc/excrypto/internal/cpu"
 	"testing"
 )
 

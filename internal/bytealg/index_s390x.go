@@ -4,7 +4,7 @@
 
 package bytealg
 
-import "internal/cpu"
+import "github.com/runZeroInc/excrypto/internal/cpu"
 
 const MaxBruteForce = 64
 

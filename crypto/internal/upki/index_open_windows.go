@@ -5,7 +5,7 @@
 package upki
 
 import (
-	"internal/syscall/windows"
+	"github.com/runZeroInc/excrypto/internal/syscall/windows"
 	"io"
 	"os"
 	"path/filepath"

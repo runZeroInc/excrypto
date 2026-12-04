@@ -7,8 +7,8 @@
 package cpu_test
 
 import (
-	. "internal/cpu"
-	"internal/godebug"
+	. "github.com/runZeroInc/excrypto/internal/cpu"
+	"github.com/runZeroInc/excrypto/internal/godebug"
 	"testing"
 )
 

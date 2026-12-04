@@ -4,7 +4,7 @@
 
 package bytealg
 
-import "internal/cpu"
+import "github.com/runZeroInc/excrypto/internal/cpu"
 
 // Empirical data shows that using Index can get better
 // performance when len(s) <= 16.

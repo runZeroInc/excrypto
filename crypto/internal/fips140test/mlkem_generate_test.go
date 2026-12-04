@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140"
 	"github.com/runZeroInc/excrypto/internal/testenv"
-	"internal/diff"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,7 +54,7 @@ func TestMLKEM1024UpToDate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got, want) {
-		t.Errorf("mlkem1024.go is out of date; run go generate in %s\n%s", dir,
-			diff.Diff("mlkem1024.go", got, "generate1024.go", want))
+		t.Errorf("mlkem1024.go is out of date; run go generate in %s\n%s",
+			dir, "mlkem1024.go and generate1024.go differ")
 	}
 }

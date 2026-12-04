@@ -5,9 +5,9 @@
 package cpu_test
 
 import (
-	. "internal/cpu"
-	"internal/godebug"
-	"internal/testenv"
+	. "github.com/runZeroInc/excrypto/internal/cpu"
+	"github.com/runZeroInc/excrypto/internal/godebug"
+	"github.com/runZeroInc/excrypto/internal/testenv"
 	"os/exec"
 	"runtime"
 	"testing"
