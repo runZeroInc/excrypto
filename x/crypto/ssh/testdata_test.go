@@ -12,7 +12,6 @@ import (
 	"crypto/rand"
 	"fmt"
 
-	"github.com/runZeroInc/excrypto/crypto/dsa"
 	"github.com/runZeroInc/excrypto/x/crypto/ssh/testdata"
 )
 
@@ -40,20 +39,6 @@ func init() {
 		}
 		testPublicKeys[t] = testSigners[t].PublicKey()
 	}
-
-	var dsaKey dsa.PrivateKey
-	if err := dsa.GenerateParameters(&dsaKey.Parameters, rand.Reader, dsa.L1024N160); err != nil {
-		panic(fmt.Sprintf("Unable to generate DSA parameters: %v", err))
-	}
-	if err := dsa.GenerateKey(&dsaKey, rand.Reader); err != nil {
-		panic(fmt.Sprintf("Unable to generate DSA key: %v", err))
-	}
-	testPrivateKeys["dsa"] = &dsaKey
-	testSigners["dsa"], err = NewSignerFromKey(&dsaKey)
-	if err != nil {
-		panic(fmt.Sprintf("Unable to create DSA signer: %v", err))
-	}
-	testPublicKeys["dsa"] = testSigners["dsa"].PublicKey()
 
 	// Create a cert and sign it for use in tests.
 	testCert := &Certificate{

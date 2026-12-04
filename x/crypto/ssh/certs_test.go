@@ -564,6 +564,7 @@ func TestCertTypes(t *testing.T) {
 		{"legacyRSASigner", &legacyRSASigner{testSigners["rsa"]}, KeyAlgoRSA},
 		{"multiAlgoRSASignerSHA256", multiAlgoSignerSHA256, KeyAlgoRSASHA256},
 		{"multiAlgoRSASignerSHA512", multiAlgoSignerSHA512, KeyAlgoRSASHA512},
+		{InsecureCertAlgoDSAv01, testSigners["dsa"], ""},
 	}
 
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -699,5 +700,56 @@ func TestCertSignWithCertificate(t *testing.T) {
 
 	if err := cert1.SignCert(rand.Reader, certSigner); err == nil {
 		t.Fatal("successfully signed a certificate using another certificate, it is expected to fail")
+	}
+}
+
+func TestParseDSAPublicKeyAndCertificate(t *testing.T) {
+	dsaPub := testPublicKeys["dsa"]
+	if dsaPub.Type() != InsecureKeyAlgoDSA {
+		t.Fatalf("test DSA key has type %q", dsaPub.Type())
+	}
+
+	pub, err := ParsePublicKey(dsaPub.Marshal())
+	if err != nil {
+		t.Fatalf("ParsePublicKey(%s): %v", InsecureKeyAlgoDSA, err)
+	}
+	if pub.Type() != InsecureKeyAlgoDSA {
+		t.Errorf("parsed key type %q, want %q", pub.Type(), InsecureKeyAlgoDSA)
+	}
+	if _, _, _, _, err := ParseAuthorizedKey(MarshalAuthorizedKey(dsaPub)); err != nil {
+		t.Errorf("ParseAuthorizedKey(%s): %v", InsecureKeyAlgoDSA, err)
+	}
+
+	cert := &Certificate{
+		Key:             dsaPub,
+		CertType:        HostCert,
+		ValidPrincipals: []string{"host.example.com"},
+		ValidBefore:     CertTimeInfinity,
+	}
+	if err := cert.SignCert(rand.Reader, testSigners["dsa"]); err != nil {
+		t.Fatalf("SignCert: %v", err)
+	}
+
+	parsed, err := ParsePublicKey(cert.Marshal())
+	if err != nil {
+		t.Fatalf("ParsePublicKey(%s): %v", InsecureCertAlgoDSAv01, err)
+	}
+	parsedCert, ok := parsed.(*Certificate)
+	if !ok {
+		t.Fatalf("parsed key has type %T, want *Certificate", parsed)
+	}
+	if parsedCert.Type() != InsecureCertAlgoDSAv01 {
+		t.Errorf("parsed certificate type %q, want %q", parsedCert.Type(), InsecureCertAlgoDSAv01)
+	}
+	if parsedCert.Key.Type() != InsecureKeyAlgoDSA {
+		t.Errorf("certificate key type %q, want %q", parsedCert.Key.Type(), InsecureKeyAlgoDSA)
+	}
+	if parsedCert.Signature.Format != InsecureKeyAlgoDSA {
+		t.Errorf("certificate signature format %q, want %q", parsedCert.Signature.Format, InsecureKeyAlgoDSA)
+	}
+
+	checker := CertChecker{}
+	if err := checker.CheckCert("host.example.com", parsedCert); err != nil {
+		t.Errorf("CheckCert: %v", err)
 	}
 }
