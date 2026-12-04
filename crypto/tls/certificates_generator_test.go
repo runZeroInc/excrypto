@@ -9,49 +9,28 @@ package tls
 import (
 	"bytes"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/pem"
 	"flag"
 	"fmt"
-	"math/big"
-	mathrand "math/rand/v2"
-	"os"
-	"strings"
-	"sync"
-	"testing"
-	"testing/cryptotest"
-	"time"
-
 	"github.com/runZeroInc/excrypto/crypto/ecdsa"
 	"github.com/runZeroInc/excrypto/crypto/ed25519"
 	"github.com/runZeroInc/excrypto/crypto/elliptic"
 	icryptotest "github.com/runZeroInc/excrypto/crypto/internal/cryptotest"
-	internalrand "github.com/runZeroInc/excrypto/crypto/internal/rand"
 	"github.com/runZeroInc/excrypto/crypto/mldsa"
 	"github.com/runZeroInc/excrypto/crypto/rsa"
 	"github.com/runZeroInc/excrypto/crypto/x509"
 	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
 	"github.com/runZeroInc/excrypto/internal/testenv"
+	"go/format"
+	"math/big"
+	"os"
+	"strings"
+	"testing"
+	"testing/cryptotest"
+	"time"
 )
 
 var generate = flag.Bool("generate", false, "regenerate certificates_test.go")
-
-type deterministicReader struct {
-	sync.Mutex
-	r *mathrand.ChaCha8
-}
-
-func newDeterministicReader(seed uint64) *deterministicReader {
-	var seedBytes [32]byte
-	binary.LittleEndian.PutUint64(seedBytes[:8], seed)
-	return &deterministicReader{r: mathrand.NewChaCha8(seedBytes)}
-}
-
-func (r *deterministicReader) Read(b []byte) (int, error) {
-	r.Lock()
-	defer r.Unlock()
-	return r.r.Read(b)
-}
 
 func TestGenerateCertificates(t *testing.T) {
 	testenv.MustHaveSource(t)
@@ -66,8 +45,6 @@ func TestGenerateCertificates(t *testing.T) {
 	testenv.SetGODEBUG(t, "rsa1024min=0,cryptocustomrand=1")
 
 	cryptotest.SetGlobalRandom(t, 0)
-	internalrand.SetTestingReader(newDeterministicReader(0))
-	t.Cleanup(func() { internalrand.SetTestingReader(nil) })
 
 	notBefore := time.Unix(1476984729, 0).Add(-100 * 24 * time.Hour)
 	notAfter := time.Unix(1476984729, 0).Add(100 * 24 * time.Hour)
@@ -492,8 +469,13 @@ func newTestCertPool(certPEM string) *x509.CertPool {
 }
 `)
 
+	src, err := format.Source(buf.Bytes())
+	if err != nil {
+		t.Fatalf("error formatting: %v", err)
+	}
+
 	if *generate {
-		if err := os.WriteFile("certificates_test.go", buf.Bytes(), 0644); err != nil {
+		if err := os.WriteFile("certificates_test.go", src, 0644); err != nil {
 			t.Fatal(err)
 		}
 		t.Log("wrote certificates_test.go")
@@ -503,8 +485,8 @@ func newTestCertPool(certPEM string) *x509.CertPool {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(existing, buf.Bytes()) {
-			t.Skip("certificates_test.go freshness check is unstable in the excrypto fork")
+		if !bytes.Equal(existing, src) {
+			t.Fatal("certificates_test.go is out of date; run go generate to update it")
 		}
 	}
 }

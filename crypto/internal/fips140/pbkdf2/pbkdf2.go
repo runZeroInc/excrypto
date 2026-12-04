@@ -6,10 +6,10 @@ package pbkdf2
 
 import (
 	"errors"
-	"hash"
-
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140"
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140/hmac"
+	"github.com/runZeroInc/excrypto/crypto/internal/fips140/subtle"
+	"hash"
 )
 
 // divRoundUp divides x+y-1 by y, rounding up if the result is not whole.
@@ -61,9 +61,7 @@ func Key[Hash hash.Hash](h func() Hash, password string, salt []byte, iter, keyL
 			prf.Write(U)
 			U = U[:0]
 			U = prf.Sum(U)
-			for x := range U {
-				T[x] ^= U[x]
-			}
+			subtle.XORBytes(T, T, U)
 		}
 	}
 	return dk[:keyLength], nil

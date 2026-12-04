@@ -15,6 +15,7 @@ import (
 	"github.com/runZeroInc/excrypto/crypto/internal/rand"
 	"github.com/runZeroInc/excrypto/crypto/mlkem"
 	"github.com/runZeroInc/excrypto/crypto/sha3"
+	"github.com/runZeroInc/excrypto/crypto/subtle"
 	"github.com/runZeroInc/excrypto/internal/byteorder"
 )
 
@@ -248,7 +249,7 @@ func NewHybridPrivateKey(pq crypto.Decapsulator, t ecdh.KeyExchanger) (PrivateKe
 
 func (kem *hybridKEM) GenerateKey() (PrivateKey, error) {
 	seed := make([]byte, 32)
-	drbg.Read(seed)
+	subtle.WithDataIndependentTiming(func() { drbg.Read(seed) })
 	return kem.NewPrivateKey(seed)
 }
 
@@ -320,7 +321,7 @@ func (k *hybridPrivateKey) Bytes() ([]byte, error) {
 	if k.seed == nil {
 		return nil, errors.New("private key seed not available")
 	}
-	return k.seed, nil
+	return bytes.Clone(k.seed), nil
 }
 
 func (k *hybridPrivateKey) PublicKey() PublicKey {

@@ -18,7 +18,6 @@ import (
 	"github.com/runZeroInc/excrypto/crypto/mldsa"
 	"github.com/runZeroInc/excrypto/crypto/rsa"
 	"github.com/runZeroInc/excrypto/crypto/subtle"
-	"github.com/runZeroInc/excrypto/crypto/tls/internal/fips140tls"
 	"github.com/runZeroInc/excrypto/crypto/x509"
 )
 
@@ -560,7 +559,7 @@ func (hs *serverHandshakeState) checkForResumption() error {
 		// weird downgrade in client capabilities.
 		return errors.New("tls: session supported extended_master_secret but client does not")
 	}
-	if !sessionState.extMasterSecret && fips140tls.Required() {
+	if !sessionState.extMasterSecret && fips140Restrictions(c.config.noFIPS140Restrictions) {
 		if fips140ems.Value() != "0" {
 			// FIPS 140-3 requires the use of Extended Master Secret.
 			return nil
@@ -703,7 +702,7 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 		}
 		if c.vers >= VersionTLS12 {
 			certReq.hasSignatureAlgorithm = true
-			certReq.supportedSignatureAlgorithms = supportedSignatureAlgorithms(c.vers, c.vers)
+			certReq.supportedSignatureAlgorithms = supportedSignatureAlgorithms(c.vers, c.vers, fips140Restrictions(c.config.noFIPS140Restrictions))
 		}
 
 		// An empty list of certificateAuthorities signals to
@@ -793,7 +792,7 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 		hs.masterSecret = extMasterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,
 			hs.finishedHash.Sum())
 	} else {
-		if fips140tls.Required() {
+		if fips140Restrictions(c.config.noFIPS140Restrictions) {
 			if fips140ems.Value() != "0" {
 				c.sendAlert(alertHandshakeFailure)
 				return errors.New("tls: FIPS 140-3 requires the use of Extended Master Secret")
@@ -1037,13 +1036,13 @@ func (c *Conn) processCertsFromClient(certificate Certificate) error {
 			opts.Intermediates.AddCert(cert)
 		}
 
-		chains, _, _, err := certs[0].Verify(opts)
+		chains, err := certs[0].Verify(opts)
 		if err != nil {
 			c.sendAlert(alertBadCertificate)
 			return &CertificateVerificationError{UnverifiedCertificates: certs, Err: err}
 		}
 
-		c.verifiedChains, err = fipsAllowedChains(chains)
+		c.verifiedChains, err = fipsAllowedChains(chains, fips140Restrictions(c.config.noFIPS140Restrictions))
 		if err != nil {
 			c.sendAlert(alertBadCertificate)
 			return &CertificateVerificationError{UnverifiedCertificates: certs, Err: err}
@@ -1055,6 +1054,12 @@ func (c *Conn) processCertsFromClient(certificate Certificate) error {
 	c.scts = certificate.SignedCertificateTimestamps
 
 	if len(certs) > 0 {
+		if fips140Restrictions(c.config.noFIPS140Restrictions) && !isCertificateAllowedFIPS(certs[0]) {
+			c.sendAlert(alertBadCertificate)
+			err := errors.New("client's certificate is not allowed in FIPS 140-3 mode")
+			return &CertificateVerificationError{UnverifiedCertificates: certs, Err: err}
+		}
+
 		switch certs[0].PublicKey.(type) {
 		case *ecdsa.PublicKey, *rsa.PublicKey, ed25519.PublicKey:
 		case *mldsa.PublicKey:

@@ -31,23 +31,31 @@ type chanList struct {
 	// amount. This helps distinguish otherwise identical
 	// server/client muxes
 	offset uint32
+
+	// closed is set by dropAll.
+	closed bool
 }
 
 // add stores the given channel and assigns its localId while holding the
 // lock, so that getChan can never return a channel whose localId is not yet
-// initialized.
-func (c *chanList) add(ch *channel) {
+// initialized. Once dropAll has been called, add leaves the channel
+// unregistered and returns false.
+func (c *chanList) add(ch *channel) bool {
 	c.Lock()
 	defer c.Unlock()
+	if c.closed {
+		return false
+	}
 	for i := range c.chans {
 		if c.chans[i] == nil {
 			c.chans[i] = ch
 			ch.localId = uint32(i) + c.offset
-			return
+			return true
 		}
 	}
 	c.chans = append(c.chans, ch)
 	ch.localId = uint32(len(c.chans)-1) + c.offset
+	return true
 }
 
 // getChan returns the channel for the given ID.
@@ -71,7 +79,8 @@ func (c *chanList) remove(id uint32) {
 	c.Unlock()
 }
 
-// dropAll forgets all channels it knows, returning them in a slice.
+// dropAll forgets all channels it knows, returning them in a slice. No
+// channel can be added afterwards.
 func (c *chanList) dropAll() []*channel {
 	c.Lock()
 	defer c.Unlock()
@@ -84,7 +93,15 @@ func (c *chanList) dropAll() []*channel {
 		r = append(r, ch)
 	}
 	c.chans = nil
+	c.closed = true
 	return r
+}
+
+// isClosed reports whether dropAll has been called.
+func (c *chanList) isClosed() bool {
+	c.Lock()
+	defer c.Unlock()
+	return c.closed
 }
 
 // mux represents the state for the SSH connection protocol, which
@@ -353,42 +370,32 @@ func (m *mux) OpenChannel(chanType string, extra []byte) (Channel, <-chan *Reque
 
 func (m *mux) openChannel(chanType string, extra []byte) (*channel, error) {
 	ch := m.newChannel(chanType, channelOutbound, extra)
+	if m.chanList.isClosed() {
+		return nil, io.EOF
+	}
 
 	open := channelOpenMsg{
 		ChanType:         chanType,
 		PeersWindow:      ch.myWindow,
-		MaxPacketSize:    ch.maxIncomingPayload,
+		MaxPacketSize:    channelMaxPacket,
 		TypeSpecificData: extra,
 		PeersID:          ch.localId,
 	}
 	if err := m.sendMessage(open); err != nil {
 		return nil, err
 	}
-	if m.timeout == 0 {
-		m.timeout = time.Hour * 4
-	}
 
-	// Research: enable skipping of the channel open reply
-	if m.ignoreChannelOpenReply {
-		ch.decided = true
+	msg, ok := <-ch.msg
+	if !ok {
+		return nil, io.EOF
+	}
+	switch msg := msg.(type) {
+	case *channelOpenConfirmMsg:
 		return ch, nil
-	}
-
-	t := time.NewTimer(m.timeout)
-	defer t.Stop()
-
-	select {
-	case <-t.C:
-		return nil, fmt.Errorf("ssh: timeout in response to channel open")
-	case raw := (<-ch.msg):
-		switch msg := raw.(type) {
-		case *channelOpenConfirmMsg:
-			return ch, nil
-		case *channelOpenFailureMsg:
-			return nil, &OpenChannelError{msg.Reason, msg.Message}
-		default:
-			return nil, fmt.Errorf("ssh: unexpected packet in response to channel open: %T", msg)
-		}
+	case *channelOpenFailureMsg:
+		return nil, &OpenChannelError{msg.Reason, msg.Message}
+	default:
+		return nil, fmt.Errorf("ssh: unexpected packet in response to channel open: %T", msg)
 	}
 }
 

@@ -41,19 +41,27 @@ import (
 
 var testTime = func() time.Time { return time.Unix(1476984729, 0) }
 
-var testConfigServer = &Config{
-	Time: testTime,
-	Certificates: []Certificate{testECDSAP256Cert, testRSA2048Cert, testEd25519Cert, testSNICert,
-		testMLDSA44Cert, testMLDSA65Cert, testMLDSA87Cert},
-	ClientCAs: testClientRootCertPool,
+var testKeyLogWriter io.Writer
+
+func testConfigServer() *Config {
+	return &Config{
+		Time: testTime,
+		Certificates: []Certificate{testECDSAP256Cert, testRSA2048Cert, testEd25519Cert, testSNICert,
+			testMLDSA44Cert, testMLDSA65Cert, testMLDSA87Cert},
+		ClientCAs:    testClientRootCertPool,
+		KeyLogWriter: testKeyLogWriter,
+	}
 }
 
-var testConfigClient = &Config{
-	Time: testTime,
-	Certificates: []Certificate{testClientECDSAP256Cert, testClientRSA2048Cert, testClientEd25519Cert,
-		testClientMLDSA44Cert, testClientMLDSA65Cert, testClientMLDSA87Cert},
-	RootCAs:    testRootCertPool,
-	ServerName: "test.golang.example",
+func testConfigClient() *Config {
+	return &Config{
+		Time: testTime,
+		Certificates: []Certificate{testClientECDSAP256Cert, testClientRSA2048Cert, testClientEd25519Cert,
+			testClientMLDSA44Cert, testClientMLDSA65Cert, testClientMLDSA87Cert},
+		RootCAs:      testRootCertPool,
+		ServerName:   "test.golang.example",
+		KeyLogWriter: testKeyLogWriter,
+	}
 }
 
 func TestX509KeyPair(t *testing.T) {
@@ -205,17 +213,35 @@ func newLocalListener(t testing.TB) net.Listener {
 }
 
 func runWithFIPSEnabled(t *testing.T, testFunc func(t *testing.T)) {
-	originalFIPS := fips140tls.Required()
+	originalRequired := fips140tls.Required()
+	originalForced := fips140tls.Forced()
 	defer func() {
-		if originalFIPS {
+		fips140tls.TestingOnlyAbandon()
+		if originalForced {
 			fips140tls.Force()
-		} else {
-			fips140tls.TestingOnlyAbandon()
+		} else if originalRequired {
+			fips140tls.TestingOnlyRequire()
+		}
+	}()
+
+	fips140tls.TestingOnlyRequire()
+	t.Run("fips140tls", testFunc)
+}
+
+func runWithFIPS140Forced(t *testing.T, testFunc func(t *testing.T)) {
+	originalRequired := fips140tls.Required()
+	originalForced := fips140tls.Forced()
+	defer func() {
+		fips140tls.TestingOnlyAbandon()
+		if originalForced {
+			fips140tls.Force()
+		} else if originalRequired {
+			fips140tls.TestingOnlyRequire()
 		}
 	}()
 
 	fips140tls.Force()
-	t.Run("fips140tls", testFunc)
+	t.Run("fips140tls-forced", testFunc)
 }
 
 func runWithFIPSDisabled(t *testing.T, testFunc func(t *testing.T)) {
@@ -226,12 +252,14 @@ func runWithFIPSDisabled(t *testing.T, testFunc func(t *testing.T)) {
 		return
 	}
 
-	originalFIPS := fips140tls.Required()
+	originalRequired := fips140tls.Required()
+	originalForced := fips140tls.Forced()
 	defer func() {
-		if originalFIPS {
+		fips140tls.TestingOnlyAbandon()
+		if originalForced {
 			fips140tls.Force()
-		} else {
-			fips140tls.TestingOnlyAbandon()
+		} else if originalRequired {
+			fips140tls.TestingOnlyRequire()
 		}
 	}()
 
@@ -321,7 +349,7 @@ func TestDeadlineOnWrite(t *testing.T) {
 			srvCh <- nil
 			return
 		}
-		srv := Server(sconn, testConfigServer.Clone())
+		srv := Server(sconn, testConfigServer())
 		if err := srv.Handshake(); err != nil {
 			srvCh <- nil
 			return
@@ -329,7 +357,7 @@ func TestDeadlineOnWrite(t *testing.T) {
 		srvCh <- srv
 	}()
 
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	clientConfig.MaxVersion = VersionTLS12
 	conn, err := Dial("tcp", ln.Addr().String(), clientConfig)
 	if err != nil {
@@ -459,7 +487,7 @@ func testConnReadNonzeroAndEOF(t *testing.T, delay time.Duration) error {
 			srvCh <- nil
 			return
 		}
-		serverConfig := testConfigServer.Clone()
+		serverConfig := testConfigServer()
 		srv := Server(sconn, serverConfig)
 		if err := srv.Handshake(); err != nil {
 			serr = fmt.Errorf("handshake: %v", err)
@@ -469,7 +497,7 @@ func testConnReadNonzeroAndEOF(t *testing.T, delay time.Duration) error {
 		srvCh <- srv
 	}()
 
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	// In TLS 1.3, alerts are encrypted and disguised as application data, so
 	// the opportunistic peek won't work.
 	clientConfig.MaxVersion = VersionTLS12
@@ -509,7 +537,7 @@ func TestTLSUniqueMatches(t *testing.T) {
 	ln := newLocalListener(t)
 	defer ln.Close()
 
-	serverConfig := testConfigServer.Clone()
+	serverConfig := testConfigServer()
 	serverConfig.MaxVersion = VersionTLS12 // TLSUnique is not defined in TLS 1.3
 
 	serverTLSUniques := make(chan []byte)
@@ -537,7 +565,7 @@ func TestTLSUniqueMatches(t *testing.T) {
 		}
 	}()
 
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	clientConfig.ClientSessionCache = NewLRUClientSessionCache(1)
 	conn, err := Dial("tcp", ln.Addr().String(), clientConfig)
 	if err != nil {
@@ -655,7 +683,7 @@ func TestConnCloseBreakingWrite(t *testing.T) {
 			srvCh <- nil
 			return
 		}
-		serverConfig := testConfigServer.Clone()
+		serverConfig := testConfigServer()
 		srv := Server(sconn, serverConfig)
 		if err := srv.Handshake(); err != nil {
 			serr = fmt.Errorf("handshake: %v", err)
@@ -675,7 +703,7 @@ func TestConnCloseBreakingWrite(t *testing.T) {
 		Conn: cconn,
 	}
 
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	tconn := Client(conn, clientConfig)
 	if err := tconn.Handshake(); err != nil {
 		t.Fatal(err)
@@ -732,7 +760,7 @@ func TestConnCloseWrite(t *testing.T) {
 		}
 		defer sconn.Close()
 
-		serverConfig := testConfigServer.Clone()
+		serverConfig := testConfigServer()
 		srv := Server(sconn, serverConfig)
 		if err := srv.Handshake(); err != nil {
 			return fmt.Errorf("handshake: %v", err)
@@ -762,7 +790,7 @@ func TestConnCloseWrite(t *testing.T) {
 	clientCloseWrite := func() error {
 		defer close(clientDoneChan)
 
-		clientConfig := testConfigClient.Clone()
+		clientConfig := testConfigClient()
 		conn, err := Dial("tcp", ln.Addr().String(), clientConfig)
 		if err != nil {
 			return err
@@ -817,7 +845,7 @@ func TestConnCloseWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer netConn.Close()
-		conn := Client(netConn, testConfigClient.Clone())
+		conn := Client(netConn, testConfigClient())
 
 		if err := conn.CloseWrite(); err != errEarlyCloseWrite {
 			t.Errorf("CloseWrite error = %v; want errEarlyCloseWrite", err)
@@ -836,7 +864,7 @@ func TestWarningAlertFlood(t *testing.T) {
 		}
 		defer sconn.Close()
 
-		serverConfig := testConfigServer.Clone()
+		serverConfig := testConfigServer()
 		srv := Server(sconn, serverConfig)
 		if err := srv.Handshake(); err != nil {
 			return fmt.Errorf("handshake: %v", err)
@@ -858,7 +886,7 @@ func TestWarningAlertFlood(t *testing.T) {
 	errChan := make(chan error, 1)
 	go func() { errChan <- server() }()
 
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	clientConfig.MaxVersion = VersionTLS12 // there are no warning alerts in TLS 1.3
 	conn, err := Dial("tcp", ln.Addr().String(), clientConfig)
 	if err != nil {
@@ -996,17 +1024,24 @@ func TestCloneNonFuncFields(t *testing.T) {
 			f.Set(reflect.ValueOf([]EncryptedClientHelloKey{
 				{Config: []byte{1}, PrivateKey: []byte{1}},
 			}))
-		case "Personality":
-			f.Set(reflect.ValueOf(&Personality{Name: "a"}))
-		case "mutex", "autoSessionTicketKeys", "sessionTicketKeys":
+		case "UPKIRevocation":
+			f.Set(reflect.ValueOf(UPKIRevocationConfig{
+				Disabled:    true,
+				Directory:   "test",
+				MissingData: UPKIRevocationPolicyAllow,
+				NotCovered:  UPKIRevocationPolicyReject,
+				MissingSCTs: UPKIRevocationPolicyReject,
+			}))
+		case "mutex", "autoSessionTicketKeys", "sessionTicketKeys", "noFIPS140Restrictions":
 			continue // these are unexported fields that are handled separately
 		default:
 			t.Errorf("all fields must be accounted for, but saw unknown field %q", fn)
 		}
 	}
-	// Set the unexported fields related to session ticket keys, which are copied with Clone().
+	// Set the unexported fields that are copied with Clone().
 	c1.autoSessionTicketKeys = []ticketKey{c1.ticketKeyFromBytes(c1.SessionTicketKey)}
 	c1.sessionTicketKeys = []ticketKey{c1.ticketKeyFromBytes(c1.SessionTicketKey)}
+	c1.noFIPS140Restrictions = true
 
 	c2 := c1.Clone()
 	if !reflect.DeepEqual(&c1, c2) {
@@ -1062,7 +1097,7 @@ func throughput(b *testing.B, version uint16, totalBytes int64, dynamicRecordSiz
 				// (cannot call b.Fatal in goroutine)
 				panic(fmt.Errorf("accept: %v", err))
 			}
-			serverConfig := testConfigServer.Clone()
+			serverConfig := testConfigServer()
 			serverConfig.CipherSuites = nil // the defaults may prefer faster ciphers
 			serverConfig.DynamicRecordSizingDisabled = dynamicRecordSizingDisabled
 			srv := Server(sconn, serverConfig)
@@ -1076,7 +1111,7 @@ func throughput(b *testing.B, version uint16, totalBytes int64, dynamicRecordSiz
 	}()
 
 	b.SetBytes(totalBytes)
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	clientConfig.CipherSuites = nil // the defaults may prefer faster ciphers
 	clientConfig.DynamicRecordSizingDisabled = dynamicRecordSizingDisabled
 	clientConfig.MaxVersion = version
@@ -1160,7 +1195,7 @@ func latency(b *testing.B, version uint16, bps int, dynamicRecordSizingDisabled 
 				// (cannot call b.Fatal in goroutine)
 				panic(fmt.Errorf("accept: %v", err))
 			}
-			serverConfig := testConfigServer.Clone()
+			serverConfig := testConfigServer()
 			serverConfig.DynamicRecordSizingDisabled = dynamicRecordSizingDisabled
 			srv := Server(&slowConn{sconn, bps}, serverConfig)
 			if err := srv.Handshake(); err != nil {
@@ -1170,7 +1205,7 @@ func latency(b *testing.B, version uint16, bps int, dynamicRecordSizingDisabled 
 		}
 	}()
 
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	clientConfig.DynamicRecordSizingDisabled = dynamicRecordSizingDisabled
 	clientConfig.MaxVersion = version
 
@@ -1427,7 +1462,7 @@ func TestConnectionState(t *testing.T) {
 // Issue 28744: Ensure that we don't modify memory
 // that Config doesn't own such as Certificates.
 func TestBuildNameToCertificate_doesntModifyCertificates(t *testing.T) {
-	config := testConfigServer.Clone()
+	config := testConfigServer()
 	config.Certificates = []Certificate{testRSA2048Cert, testSNICert}
 
 	config.BuildNameToCertificate()
@@ -1868,12 +1903,12 @@ func (s brokenSigner) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts
 // TestPKCS1OnlyCert uses a client certificate with a broken crypto.Signer that
 // always makes PKCS #1 v1.5 signatures, so can't be used with RSA-PSS.
 func TestPKCS1OnlyCert(t *testing.T) {
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	clientConfig.Certificates = []Certificate{{
 		Certificate: testClientRSA2048Cert.Certificate,
 		PrivateKey:  brokenSigner{testClientRSA2048Key},
 	}}
-	serverConfig := testConfigServer.Clone()
+	serverConfig := testConfigServer()
 	serverConfig.MaxVersion = VersionTLS12 // TLS 1.3 doesn't support PKCS #1 v1.5
 	serverConfig.ClientAuth = RequireAnyClientCert
 
@@ -1950,11 +1985,11 @@ func testVerifyCertificates(t *testing.T, version uint16) {
 			var serverVerifyConnection, clientVerifyConnection bool
 			var serverVerifyPeerCertificates, clientVerifyPeerCertificates bool
 
-			clientConfig := testConfigClient.Clone()
+			clientConfig := testConfigClient()
 			clientConfig.MaxVersion = version
 			clientConfig.MinVersion = version
 			clientConfig.ClientSessionCache = NewLRUClientSessionCache(1)
-			serverConfig := testConfigServer.Clone()
+			serverConfig := testConfigServer()
 			serverConfig.MaxVersion = version
 			serverConfig.MinVersion = version
 
@@ -2231,8 +2266,8 @@ func TestHandshakeMLKEM(t *testing.T) {
 		},
 	}
 
-	baseServerConfig := testConfigServer.Clone()
-	baseClientConfig := testConfigClient.Clone()
+	baseServerConfig := testConfigServer()
+	baseClientConfig := testConfigClient()
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			if fips140tls.Required() && test.expectSelected == X25519 {
@@ -2290,46 +2325,204 @@ func TestHandshakeMLKEM(t *testing.T) {
 	}
 }
 
+// TestAdvertisedSignatureAlgorithms checks the signature_algorithms and
+// signature_algorithms_cert extensions sent in ClientHello and
+// CertificateRequest messages, by default and with GODEBUG=tlssigalgscert=1.
+func TestAdvertisedSignatureAlgorithms(t *testing.T) {
+	pss := []SignatureScheme{PSSWithSHA256, PSSWithSHA384, PSSWithSHA512}
+	pkcs1 := []SignatureScheme{PKCS1WithSHA256, PKCS1WithSHA384, PKCS1WithSHA512}
+	sha1 := []SignatureScheme{PKCS1WithSHA1, ECDSAWithSHA1}
+	// legacyCert is the signature_algorithms_cert extension sent with
+	// GODEBUG=tlssigalgscert=1. It matches Go 1.26, so it has no ML-DSA.
+	legacyCert := []SignatureScheme{
+		PSSWithSHA256,
+		ECDSAWithP256AndSHA256,
+		Ed25519,
+		PSSWithSHA384,
+		PSSWithSHA512,
+		PKCS1WithSHA256,
+		PKCS1WithSHA384,
+		PKCS1WithSHA512,
+		ECDSAWithP384AndSHA384,
+		ECDSAWithP521AndSHA512,
+		PKCS1WithSHA1,
+		ECDSAWithSHA1,
+	}
+	if fips140tls.Required() {
+		legacyCert = slices.DeleteFunc(legacyCert, func(s SignatureScheme) bool {
+			return !slices.Contains(allowedSignatureAlgorithmsFIPS, s)
+		})
+	}
+	versions := []struct {
+		minVers, maxVers uint16
+	}{
+		{VersionTLS12, VersionTLS12},
+		{VersionTLS12, VersionTLS13},
+		{VersionTLS13, VersionTLS13},
+		{VersionTLS10, VersionTLS13},
+	}
+
+	// clientHello returns the signature algorithms of a TLS 1.3-only
+	// ClientHello, and certificateRequest returns the signature_algorithms of
+	// a TLS 1.3 CertificateRequest, as seen by the client.
+	clientHello := func(t *testing.T) (sigAlgs, sigAlgsCert []SignatureScheme) {
+		config := testConfigClient()
+		config.MinVersion = VersionTLS13
+		hello, _, _, err := Client(nil, config).makeClientHello()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hello.supportedSignatureAlgorithms, hello.supportedSignatureAlgorithmsCert
+	}
+	certificateRequest := func(t *testing.T) (sigAlgs []SignatureScheme) {
+		serverConfig := testConfigServer()
+		serverConfig.MinVersion = VersionTLS13
+		serverConfig.ClientAuth = RequestClientCert
+		clientConfig := testConfigClient()
+		clientConfig.GetClientCertificate = func(cri *CertificateRequestInfo) (*Certificate, error) {
+			sigAlgs = cri.SignatureSchemes
+			return new(Certificate), nil
+		}
+		if _, _, err := testHandshake(t, clientConfig, serverConfig); err != nil {
+			t.Fatal(err)
+		}
+		return sigAlgs
+	}
+
+	// checkDefault checks what is advertised for a range of TLS versions when
+	// signature_algorithms_cert is not sent.
+	checkDefault := func(t *testing.T, minVers, maxVers uint16) {
+		sigAlgs, sigAlgsCert := advertisedSignatureAlgorithms(minVers, maxVers, fips140tls.Required())
+		if sigAlgsCert != nil {
+			t.Errorf("signature_algorithms_cert = %v, want it omitted", sigAlgsCert)
+		}
+
+		// Without signature_algorithms_cert, signature_algorithms also applies
+		// to certificates. It lists the algorithms supported in handshake
+		// messages, and PKCS#1 v1.5 even if only TLS 1.3 is enabled, since
+		// crypto/x509 supports it.
+		handshake := supportedSignatureAlgorithms(minVers, maxVers, fips140tls.Required())
+		want := slices.DeleteFunc(defaultSupportedSignatureAlgorithms(), func(s SignatureScheme) bool {
+			return !slices.Contains(handshake, s) && !slices.Contains(pkcs1, s)
+		})
+		if !slices.Equal(sigAlgs, want) {
+			t.Errorf("signature_algorithms = %v, want %v", sigAlgs, want)
+		}
+
+		// SHA-1 is never advertised if only TLS 1.3 is enabled.
+		for _, s := range sha1 {
+			if minVers >= VersionTLS13 && slices.Contains(sigAlgs, s) {
+				t.Errorf("signature_algorithms = %v, want %v omitted", sigAlgs, s)
+			}
+		}
+
+		// A peer with an RSA key that follows our preference order must reach
+		// an algorithm it can use in TLS 1.3 handshake messages before it
+		// reaches PKCS#1 v1.5.
+		for _, s := range pss {
+			if slices.Index(sigAlgs, s) > slices.Index(sigAlgs, pkcs1[0]) {
+				t.Errorf("%v is after %v in signature_algorithms %v", s, pkcs1[0], sigAlgs)
+			}
+		}
+	}
+
+	// checkLegacy checks what is advertised for a range of TLS versions with
+	// GODEBUG=tlssigalgscert=1.
+	checkLegacy := func(t *testing.T, minVers, maxVers uint16) {
+		sigAlgs, sigAlgsCert := advertisedSignatureAlgorithms(minVers, maxVers, fips140tls.Required())
+		if want := supportedSignatureAlgorithms(minVers, maxVers, fips140tls.Required()); !slices.Equal(sigAlgs, want) {
+			t.Errorf("signature_algorithms = %v, want %v", sigAlgs, want)
+		}
+		if !slices.Equal(sigAlgsCert, legacyCert) {
+			t.Errorf("signature_algorithms_cert = %v, want %v", sigAlgsCert, legacyCert)
+		}
+	}
+
+	// By default signature_algorithms_cert is not sent, and tlssha1=1 must not
+	// add SHA-1 to TLS 1.3-only lists.
+	for _, godebug := range []string{"tlssigalgscert=0", "tlssigalgscert=0,tlssha1=1"} {
+		t.Run(godebug, func(t *testing.T) {
+			testenv.SetGODEBUG(t, godebug)
+			for _, tt := range versions {
+				t.Run(VersionName(tt.minVers)+"-"+VersionName(tt.maxVers), func(t *testing.T) {
+					checkDefault(t, tt.minVers, tt.maxVers)
+				})
+			}
+
+			sigAlgs, sigAlgsCert := clientHello(t)
+			if want, _ := advertisedSignatureAlgorithms(VersionTLS13, VersionTLS13, fips140tls.Required()); !slices.Equal(sigAlgs, want) {
+				t.Errorf("ClientHello signature_algorithms = %v, want %v", sigAlgs, want)
+			}
+			if sigAlgsCert != nil {
+				t.Errorf("ClientHello signature_algorithms_cert = %v, want it omitted", sigAlgsCert)
+			}
+			if sigAlgs := certificateRequest(t); !slices.Contains(sigAlgs, PKCS1WithSHA256) {
+				t.Errorf("CertificateRequest signature_algorithms = %v, want PKCS#1 v1.5 included", sigAlgs)
+			}
+		})
+	}
+
+	t.Run("tlssigalgscert=1", func(t *testing.T) {
+		testenv.SetGODEBUG(t, "tlssigalgscert=1")
+		for _, tt := range versions {
+			t.Run(VersionName(tt.minVers)+"-"+VersionName(tt.maxVers), func(t *testing.T) {
+				checkLegacy(t, tt.minVers, tt.maxVers)
+			})
+		}
+
+		sigAlgs, sigAlgsCert := clientHello(t)
+		if slices.Contains(sigAlgs, PKCS1WithSHA256) {
+			t.Errorf("ClientHello signature_algorithms = %v, want PKCS#1 v1.5 omitted", sigAlgs)
+		}
+		if !slices.Equal(sigAlgsCert, legacyCert) {
+			t.Errorf("ClientHello signature_algorithms_cert = %v, want %v", sigAlgsCert, legacyCert)
+		}
+		if sigAlgs := certificateRequest(t); slices.Contains(sigAlgs, PKCS1WithSHA256) {
+			t.Errorf("CertificateRequest signature_algorithms = %v, want PKCS#1 v1.5 omitted", sigAlgs)
+		}
+	})
+}
+
 // TestSupportedSignatureAlgorithmsMLDSAGating asserts the spec-mandated
 // version-level gating of ML-DSA. Outside the FIPS 140-3 v1.0.0 module:
 // ML-DSA MUST NOT appear in the TLS 1.2 advertised list, MUST appear in
 // the TLS 1.3 advertised list. Under FIPS 140-3 v1.0.0 (which doesn't include
-// ML-DSA), ML-DSA MUST NOT be advertised in either extension.
+// ML-DSA), ML-DSA MUST NOT be advertised for handshake messages or certificates.
 func TestSupportedSignatureAlgorithmsMLDSAGating(t *testing.T) {
 	mldsaSchemes := []SignatureScheme{MLDSA44, MLDSA65, MLDSA87}
 
 	if fips140.Version() == "v1.0.0" {
-		fullRange := supportedSignatureAlgorithms(VersionTLS10, VersionTLS13)
-		certExt := supportedSignatureAlgorithmsCert(VersionTLS10, VersionTLS13)
+		fullRange := supportedSignatureAlgorithms(VersionTLS10, VersionTLS13, fips140tls.Required())
+		fullRangeCert := enabledSignatureAlgorithms(VersionTLS10, VersionTLS13, sigAlgCertificate, fips140tls.Required())
 		for _, s := range mldsaSchemes {
 			if slices.Contains(fullRange, s) {
 				t.Errorf("supportedSignatureAlgorithms contains %v under FIPS 140-3 v1.0.0", s)
 			}
-			if slices.Contains(certExt, s) {
-				t.Errorf("supportedSignatureAlgorithmsCert contains %v under FIPS 140-3 v1.0.0", s)
+			if slices.Contains(fullRangeCert, s) {
+				t.Errorf("certificate signature algorithms contain %v under FIPS 140-3 v1.0.0", s)
 			}
 		}
 		return
 	}
 
-	tls12Only := supportedSignatureAlgorithms(VersionTLS12, VersionTLS12)
-	tls12OnlyCert := supportedSignatureAlgorithmsCert(VersionTLS12, VersionTLS12)
+	tls12Only := supportedSignatureAlgorithms(VersionTLS12, VersionTLS12, fips140tls.Required())
+	tls12OnlyCert := enabledSignatureAlgorithms(VersionTLS12, VersionTLS12, sigAlgCertificate, fips140tls.Required())
 	for _, s := range mldsaSchemes {
 		if slices.Contains(tls12Only, s) {
 			t.Errorf("supportedSignatureAlgorithms(TLS12, TLS12) contains %v; ML-DSA must not be advertised in TLS 1.2", s)
 		}
 		if slices.Contains(tls12OnlyCert, s) {
-			t.Errorf("supportedSignatureAlgorithmsCert(TLS12, TLS12) contains %v; ML-DSA must not be advertised in TLS 1.2", s)
+			t.Errorf("TLS 1.2 certificate signature algorithms contain %v; ML-DSA must not be advertised in TLS 1.2", s)
 		}
 	}
-	tls13Only := supportedSignatureAlgorithms(VersionTLS13, VersionTLS13)
-	tls13OnlyCert := supportedSignatureAlgorithmsCert(VersionTLS13, VersionTLS13)
+	tls13Only := supportedSignatureAlgorithms(VersionTLS13, VersionTLS13, fips140tls.Required())
+	tls13OnlyCert := enabledSignatureAlgorithms(VersionTLS13, VersionTLS13, sigAlgCertificate, fips140tls.Required())
 	for _, s := range mldsaSchemes {
 		if !slices.Contains(tls13Only, s) {
 			t.Errorf("supportedSignatureAlgorithms(TLS13, TLS13) is missing %v", s)
 		}
 		if !slices.Contains(tls13OnlyCert, s) {
-			t.Errorf("supportedSignatureAlgorithmsCert(TLS13, TLS13) is missing %v", s)
+			t.Errorf("TLS 1.3 certificate signature algorithms are missing %v", s)
 		}
 	}
 }
@@ -2346,9 +2539,9 @@ func TestHandshakeMLDSA(t *testing.T) {
 	} {
 		t.Run(tt.name+"/ServerAuth", func(t *testing.T) {
 			t.Parallel()
-			serverConfig := testConfigServer.Clone()
+			serverConfig := testConfigServer()
 			serverConfig.Certificates = []Certificate{tt.cert}
-			clientConfig := testConfigClient.Clone()
+			clientConfig := testConfigClient()
 			_, cs, err := testHandshake(t, clientConfig, serverConfig)
 			if fips140.Version() == "v1.0.0" {
 				if err == nil {
@@ -2373,10 +2566,10 @@ func TestHandshakeMLDSA(t *testing.T) {
 		})
 		t.Run(tt.name+"/ClientAuth", func(t *testing.T) {
 			t.Parallel()
-			serverConfig := testConfigServer.Clone()
+			serverConfig := testConfigServer()
 			serverConfig.Certificates = []Certificate{testECDSAP256Cert}
 			serverConfig.ClientAuth = RequireAndVerifyClientCert
-			clientConfig := testConfigClient.Clone()
+			clientConfig := testConfigClient()
 			clientConfig.Certificates = []Certificate{tt.client}
 			ss, _, err := testHandshake(t, clientConfig, serverConfig)
 			if fips140.Version() == "v1.0.0" {
@@ -2402,10 +2595,10 @@ func TestHandshakeMLDSA(t *testing.T) {
 		})
 		t.Run(tt.name+"/MutualAuth", func(t *testing.T) {
 			t.Parallel()
-			serverConfig := testConfigServer.Clone()
+			serverConfig := testConfigServer()
 			serverConfig.Certificates = []Certificate{tt.cert}
 			serverConfig.ClientAuth = RequireAndVerifyClientCert
-			clientConfig := testConfigClient.Clone()
+			clientConfig := testConfigClient()
 			clientConfig.Certificates = []Certificate{tt.client}
 			ss, cs, err := testHandshake(t, clientConfig, serverConfig)
 			if fips140.Version() == "v1.0.0" {
@@ -2434,11 +2627,11 @@ func TestHandshakeMLDSA(t *testing.T) {
 				}
 				cryptotest.MustMinimumFIPS140ModuleVersion(t, "v1.26.0")
 				t.Parallel()
-				serverConfig := testConfigServer.Clone()
+				serverConfig := testConfigServer()
 				serverConfig.MinVersion = VersionTLS10
 				serverConfig.Certificates = []Certificate{tt.cert}
 				serverConfig.MaxVersion = v
-				clientConfig := testConfigClient.Clone()
+				clientConfig := testConfigClient()
 				clientConfig.MinVersion = VersionTLS10
 				if _, _, err := testHandshake(t, clientConfig, serverConfig); err == nil {
 					t.Fatal("expected handshake failure when ML-DSA is the only server cert and the negotiation is not TLS 1.3")
@@ -2457,10 +2650,10 @@ func TestHandshakeMLDSA(t *testing.T) {
 			t.Run(name+"/Client", func(t *testing.T) {
 				cryptotest.MustMinimumFIPS140ModuleVersion(t, "v1.26.0")
 				t.Parallel()
-				serverConfig := testConfigServer.Clone()
+				serverConfig := testConfigServer()
 				serverConfig.MinVersion = VersionTLS10
 				serverConfig.ClientAuth = RequireAndVerifyClientCert
-				clientConfig := testConfigClient.Clone()
+				clientConfig := testConfigClient()
 				clientConfig.MinVersion = VersionTLS10
 				clientConfig.Certificates = []Certificate{tt.client}
 				clientConfig.MaxVersion = v
@@ -2482,12 +2675,12 @@ func TestHandshakeMLDSA(t *testing.T) {
 		t.Run(tt.name+"/CorruptedSignature/Server", func(t *testing.T) {
 			cryptotest.MustMinimumFIPS140ModuleVersion(t, "v1.26.0")
 			t.Parallel()
-			serverConfig := testConfigServer.Clone()
+			serverConfig := testConfigServer()
 			serverConfig.Certificates = []Certificate{{
 				Certificate: tt.cert.Certificate,
 				PrivateKey:  bitFlippingSigner{tt.cert.PrivateKey.(crypto.Signer)},
 			}}
-			clientConfig := testConfigClient.Clone()
+			clientConfig := testConfigClient()
 			_, _, err := testHandshake(t, clientConfig, serverConfig)
 			if err == nil {
 				t.Fatal("handshake unexpectedly succeeded with corrupted ML-DSA signature")
@@ -2502,9 +2695,9 @@ func TestHandshakeMLDSA(t *testing.T) {
 		t.Run(tt.name+"/CorruptedSignature/Client", func(t *testing.T) {
 			cryptotest.MustMinimumFIPS140ModuleVersion(t, "v1.26.0")
 			t.Parallel()
-			serverConfig := testConfigServer.Clone()
+			serverConfig := testConfigServer()
 			serverConfig.ClientAuth = RequireAndVerifyClientCert
-			clientConfig := testConfigClient.Clone()
+			clientConfig := testConfigClient()
 			clientConfig.Certificates = []Certificate{{
 				Certificate: tt.client.Certificate,
 				PrivateKey:  bitFlippingSigner{tt.client.PrivateKey.(crypto.Signer)},
@@ -2562,7 +2755,7 @@ func TestEarlyLargeCertMsg(t *testing.T) {
 	}()
 
 	expectedErr := "tls: handshake message of length 131071 bytes exceeds maximum of 65536 bytes"
-	servConn := Server(server, testConfigServer.Clone())
+	servConn := Server(server, testConfigServer())
 	err := servConn.Handshake()
 	if err == nil {
 		t.Fatal("unexpected success")
@@ -2594,7 +2787,7 @@ func TestLargeCertMsg(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clientConfig, serverConfig := testConfigClient.Clone(), testConfigServer.Clone()
+	clientConfig, serverConfig := testConfigClient(), testConfigServer()
 	clientConfig.InsecureSkipVerify = true
 	serverConfig.Certificates = []Certificate{
 		{
@@ -2672,7 +2865,7 @@ func TestECH(t *testing.T) {
 	})
 	echConfigList := builder.BytesOrPanic()
 
-	clientConfig, serverConfig := testConfigClient.Clone(), testConfigServer.Clone()
+	clientConfig, serverConfig := testConfigClient(), testConfigServer()
 	clientConfig.Time = nil
 	clientConfig.MinVersion = VersionTLS13
 	clientConfig.ServerName = "secret.example"
@@ -2759,7 +2952,7 @@ func TestMessageSigner(t *testing.T) {
 }
 
 func testMessageSigner(t *testing.T, version uint16) {
-	clientConfig, serverConfig := testConfigClient.Clone(), testConfigServer.Clone()
+	clientConfig, serverConfig := testConfigClient(), testConfigServer()
 	serverConfig.ClientAuth = RequireAnyClientCert
 	clientConfig.MinVersion = version
 	clientConfig.MaxVersion = version
@@ -2854,11 +3047,11 @@ func TestInvalidHandshakeSignature(t *testing.T) {
 }
 
 func testInvalidHandshakeSignature(t *testing.T, version uint16) {
-	serverConfig := testConfigServer.Clone()
+	serverConfig := testConfigServer()
 	serverConfig.MaxVersion = version
 	serverConfig.MinVersion = version
 	serverConfig.SessionTicketsDisabled = true
-	clientConfig := testConfigClient.Clone()
+	clientConfig := testConfigClient()
 	clientConfig.MaxVersion = version
 	clientConfig.MinVersion = version
 
@@ -2952,7 +3145,7 @@ func TestKeyLogWriterErr(t *testing.T) {
 }
 
 func testLocalCertificate(t *testing.T, version uint16, callback bool) {
-	clientConfig, serverConfig := testConfigClient.Clone(), testConfigServer.Clone()
+	clientConfig, serverConfig := testConfigClient(), testConfigServer()
 
 	clientConfig.MinVersion, serverConfig.MinVersion = version, version
 	clientConfig.MaxVersion, serverConfig.MaxVersion = version, version
@@ -2961,7 +3154,7 @@ func testLocalCertificate(t *testing.T, version uint16, callback bool) {
 	}
 	serverConfig.ClientAuth = RequestClientCert
 
-	serverCert, clientCert := testConfigServer.Certificates[0], testConfigClient.Certificates[0]
+	serverCert, clientCert := testConfigServer().Certificates[0], testConfigClient().Certificates[0]
 
 	if callback {
 		clientConfig.GetClientCertificate = func(_ *CertificateRequestInfo) (*Certificate, error) {
@@ -3011,7 +3204,7 @@ func TestLocalCertificate(t *testing.T) {
 }
 
 func testLocalCertificateResumption(t *testing.T, version uint16, callback bool) {
-	clientConfig, serverConfig := testConfigClient.Clone(), testConfigServer.Clone()
+	clientConfig, serverConfig := testConfigClient(), testConfigServer()
 
 	clientConfig.MinVersion, serverConfig.MinVersion = version, version
 	clientConfig.MaxVersion, serverConfig.MaxVersion = version, version
@@ -3021,7 +3214,7 @@ func testLocalCertificateResumption(t *testing.T, version uint16, callback bool)
 	clientConfig.ClientSessionCache = NewLRUClientSessionCache(1)
 	serverConfig.ClientAuth = RequestClientCert
 
-	serverCert, clientCert := testConfigServer.Certificates[0], testConfigClient.Certificates[0]
+	serverCert, clientCert := testConfigServer().Certificates[0], testConfigClient().Certificates[0]
 
 	if callback {
 		clientConfig.GetClientCertificate = func(_ *CertificateRequestInfo) (*Certificate, error) {

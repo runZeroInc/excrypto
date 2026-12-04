@@ -417,8 +417,11 @@ func (c *Certificate) CollectAllNames() []string {
 	}
 
 	for _, name := range c.URIs {
-		if util.IsURL(name) {
-			names = append(names, name)
+		if name != nil {
+			value := name.String()
+			if util.IsURL(value) {
+				names = append(names, value)
+			}
 		}
 	}
 

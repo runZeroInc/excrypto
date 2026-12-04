@@ -34,7 +34,7 @@ func (c *Certificate) ValidateWithStupidDetail(opts VerifyOptions) (chains []Cer
 	out := new(Validation)
 	out.Domain = domain
 
-	if certs, _, _, err = c.Verify(opts); err != nil {
+	if certs, err = c.Verify(opts); err != nil {
 		out.BrowserError = err.Error()
 	} else {
 		out.BrowserTrusted = true

@@ -57,7 +57,34 @@ func (i KeyUsage) String() string {
 		return "KeyUsage(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
 }
+func _() {
+	// An "invalid array index" compiler error signifies that the constant values have changed.
+	// Re-run the stringer command to generate them again.
+	var x [1]struct{}
+	_ = x[ExtKeyUsageAny-0]
+	_ = x[ExtKeyUsageServerAuth-1]
+	_ = x[ExtKeyUsageClientAuth-2]
+	_ = x[ExtKeyUsageCodeSigning-3]
+	_ = x[ExtKeyUsageEmailProtection-4]
+	_ = x[ExtKeyUsageIPSECEndSystem-5]
+	_ = x[ExtKeyUsageIPSECTunnel-6]
+	_ = x[ExtKeyUsageIPSECUser-7]
+	_ = x[ExtKeyUsageTimeStamping-8]
+	_ = x[ExtKeyUsageOCSPSigning-9]
+	_ = x[ExtKeyUsageMicrosoftServerGatedCrypto-10]
+	_ = x[ExtKeyUsageNetscapeServerGatedCrypto-11]
+	_ = x[ExtKeyUsageMicrosoftCommercialCodeSigning-12]
+	_ = x[ExtKeyUsageMicrosoftKernelCodeSigning-13]
+}
 
-// NOTE: excrypto defines a much larger set of ExtKeyUsage constants in
-// extended_key_usage.go. The upstream stringer-generated block for
-// ExtKeyUsage was removed because the constant values diverge from upstream.
+const _ExtKeyUsage_name = "anyExtendedKeyUsageserverAuthclientAuthcodeSigningemailProtectionipsecEndSystemipsecTunnelipsecUsertimeStampingOCSPSigningmsSGCnsSGCmsCodeCommsKernelCode"
+
+var _ExtKeyUsage_index = [...]uint8{0, 19, 29, 39, 50, 65, 79, 90, 99, 111, 122, 127, 132, 141, 153}
+
+func (i ExtKeyUsage) String() string {
+	idx := int(i) - 0
+	if i < 0 || idx >= len(_ExtKeyUsage_index)-1 {
+		return "ExtKeyUsage(" + strconv.FormatInt(int64(i), 10) + ")"
+	}
+	return _ExtKeyUsage_name[_ExtKeyUsage_index[idx]:_ExtKeyUsage_index[idx+1]]
+}

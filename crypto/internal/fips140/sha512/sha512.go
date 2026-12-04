@@ -32,6 +32,11 @@ const (
 	blockSize = 128
 )
 
+// The maximum number of bytes that can be passed to block(). The limit exists
+// because implementations that rely on assembly routines are not preemptible.
+const maxAsmIters = 512
+const maxAsmSize = chunk * maxAsmIters // 64KiB
+
 const (
 	chunk     = 128
 	init0     = 0x6a09e667f3bcc908
@@ -201,6 +206,13 @@ func (d *Digest) Clone() (hash.Cloner, error) {
 	return &r, nil
 }
 
+func init() {
+	fips140.RegisterApprovedHash(func(h hash.Hash) bool {
+		_, ok := h.(*Digest)
+		return ok
+	})
+}
+
 // New returns a new Digest computing the SHA-512 hash.
 func New() *Digest {
 	d := &Digest{size: size512}
@@ -249,6 +261,11 @@ func (d *Digest) Write(p []byte) (nn int, err error) {
 	}
 	if len(p) >= chunk {
 		n := len(p) &^ (chunk - 1)
+		for n > maxAsmSize {
+			block(d, p[:maxAsmSize])
+			p = p[maxAsmSize:]
+			n -= maxAsmSize
+		}
 		block(d, p[:n])
 		p = p[n:]
 	}
@@ -263,11 +280,12 @@ func (d *Digest) Sum(in []byte) []byte {
 	// Make a copy of d so that caller can keep writing and summing.
 	d0 := new(Digest)
 	*d0 = *d
-	hash := d0.checkSum()
+	var hash [size512]byte
+	d0.checkSum(&hash)
 	return append(in, hash[:d.size]...)
 }
 
-func (d *Digest) checkSum() [size512]byte {
+func (d *Digest) checkSum(digest *[size512]byte) {
 	// Padding. Add a 1 bit and 0 bits until 112 bytes mod 128.
 	len := d.len
 	var tmp [128 + 16]byte // padding + length buffer
@@ -292,7 +310,6 @@ func (d *Digest) checkSum() [size512]byte {
 		panic("d.nx != 0")
 	}
 
-	var digest [size512]byte
 	byteorder.BEPutUint64(digest[0:], d.h[0])
 	byteorder.BEPutUint64(digest[8:], d.h[1])
 	byteorder.BEPutUint64(digest[16:], d.h[2])
@@ -303,6 +320,4 @@ func (d *Digest) checkSum() [size512]byte {
 		byteorder.BEPutUint64(digest[48:], d.h[6])
 		byteorder.BEPutUint64(digest[56:], d.h[7])
 	}
-
-	return digest
 }

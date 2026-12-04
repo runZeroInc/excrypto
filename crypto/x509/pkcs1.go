@@ -6,11 +6,10 @@ package x509
 
 import (
 	"errors"
-	"math/big"
-
 	"github.com/runZeroInc/excrypto/crypto/rsa"
 	"github.com/runZeroInc/excrypto/encoding/asn1"
 	"github.com/runZeroInc/excrypto/internal/godebug"
+	"math/big"
 )
 
 // pkcs1PrivateKey is a structure which mirrors the PKCS #1 ASN.1 for an RSA private key.
@@ -178,10 +177,9 @@ func ParsePKCS1PublicKey(der []byte) (*rsa.PublicKey, error) {
 		return nil, asn1.SyntaxError{Msg: "trailing data"}
 	}
 
-	if pub.N.Sign() <= 0 || pub.E == nil || pub.E.Sign() <= 0 {
+	if pub.N.Sign() <= 0 || pub.E.Sign() <= 0 {
 		return nil, errors.New("x509: public key contains zero or negative value")
 	}
-	// ZCrypto - with our fork of crypto/rsa, we allow large public exponents.
 
 	return &rsa.PublicKey{
 		E: pub.E,

@@ -5,13 +5,12 @@
 package cpu_test
 
 import (
+	. "internal/cpu"
+	"internal/godebug"
+	"internal/testenv"
 	"os/exec"
 	"runtime"
 	"testing"
-
-	. "github.com/runZeroInc/excrypto/internal/cpu"
-	"github.com/runZeroInc/excrypto/internal/godebug"
-	"github.com/runZeroInc/excrypto/internal/testenv"
 )
 
 func MustHaveDebugOptionsSupport(t *testing.T) {

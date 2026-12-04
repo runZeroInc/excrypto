@@ -7,10 +7,9 @@
 package cpu_test
 
 import (
+	. "internal/cpu"
+	"internal/godebug"
 	"testing"
-
-	. "github.com/runZeroInc/excrypto/internal/cpu"
-	"github.com/runZeroInc/excrypto/internal/godebug"
 )
 
 func TestX86ifAVX2hasAVX(t *testing.T) {

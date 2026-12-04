@@ -9,6 +9,7 @@ import (
 	"errors"
 
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140"
+	_ "github.com/runZeroInc/excrypto/crypto/internal/fips140/check"
 )
 
 func init() {

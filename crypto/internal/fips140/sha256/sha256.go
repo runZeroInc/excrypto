@@ -26,7 +26,7 @@ const blockSize = 64
 // The maximum number of bytes that can be passed to block(). The limit exists
 // because implementations that rely on assembly routines are not preemptible.
 const maxAsmIters = 1024
-const maxAsmSize = blockSize * maxAsmIters // 64KiB
+const maxAsmSize = chunk * maxAsmIters // 64KiB
 
 const (
 	chunk     = 64
@@ -146,6 +146,13 @@ func (d *Digest) Reset() {
 	d.len = 0
 }
 
+func init() {
+	fips140.RegisterApprovedHash(func(h hash.Hash) bool {
+		_, ok := h.(*Digest)
+		return ok
+	})
+}
+
 // New returns a new Digest computing the SHA-256 hash.
 func New() *Digest {
 	d := new(Digest)
@@ -202,14 +209,15 @@ func (d *Digest) Sum(in []byte) []byte {
 	fips140.RecordApproved()
 	// Make a copy of d so that caller can keep writing and summing.
 	d0 := *d
-	hash := d0.checkSum()
+	var hash [size]byte
+	d0.checkSum(&hash)
 	if d0.is224 {
 		return append(in, hash[:size224]...)
 	}
 	return append(in, hash[:]...)
 }
 
-func (d *Digest) checkSum() [size]byte {
+func (d *Digest) checkSum(digest *[size]byte) {
 	len := d.len
 	// Padding. Add a 1 bit and 0 bits until 56 bytes mod 64.
 	var tmp [64 + 8]byte // padding + length buffer
@@ -231,8 +239,6 @@ func (d *Digest) checkSum() [size]byte {
 		panic("d.nx != 0")
 	}
 
-	var digest [size]byte
-
 	byteorder.BEPutUint32(digest[0:], d.h[0])
 	byteorder.BEPutUint32(digest[4:], d.h[1])
 	byteorder.BEPutUint32(digest[8:], d.h[2])
@@ -243,6 +249,4 @@ func (d *Digest) checkSum() [size]byte {
 	if !d.is224 {
 		byteorder.BEPutUint32(digest[28:], d.h[7])
 	}
-
-	return digest
 }

@@ -25,33 +25,35 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
-	"math/big"
-	"net"
-	"strconv"
-	"time"
-
 	"github.com/runZeroInc/excrypto/crypto"
-	"github.com/runZeroInc/excrypto/crypto/dsa"
 	"github.com/runZeroInc/excrypto/crypto/ecdh"
 	"github.com/runZeroInc/excrypto/crypto/ecdsa"
 	"github.com/runZeroInc/excrypto/crypto/ed25519"
 	"github.com/runZeroInc/excrypto/crypto/elliptic"
 	"github.com/runZeroInc/excrypto/crypto/fips140"
 	"github.com/runZeroInc/excrypto/crypto/mldsa"
+	"github.com/runZeroInc/excrypto/crypto/mlkem"
 	"github.com/runZeroInc/excrypto/crypto/rsa"
 	"github.com/runZeroInc/excrypto/crypto/sha1"
+	"github.com/runZeroInc/excrypto/crypto/sha256"
 	"github.com/runZeroInc/excrypto/crypto/x509/ct"
 	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
 	"github.com/runZeroInc/excrypto/encoding/asn1"
 	"github.com/runZeroInc/excrypto/internal/godebug"
-	"github.com/weppos/publicsuffix-go/publicsuffix"
+	"io"
+	"math/big"
+	"net"
+	"net/url"
+	"strconv"
+	"time"
+	"unicode"
 
 	// Explicitly import these for their crypto.RegisterHash init side-effects.
 	// Keep these as blank imports, even if they're imported above.
 	_ "github.com/runZeroInc/excrypto/crypto/sha1"
 	_ "github.com/runZeroInc/excrypto/crypto/sha256"
 	_ "github.com/runZeroInc/excrypto/crypto/sha512"
+
 	"github.com/runZeroInc/excrypto/x/crypto/cryptobyte"
 	cryptobyte_asn1 "github.com/runZeroInc/excrypto/x/crypto/cryptobyte/asn1"
 )
@@ -67,8 +69,9 @@ type pkixPublicKey struct {
 // public key is a SubjectPublicKeyInfo structure (see RFC 5280, Section 4.1).
 //
 // It returns a *[rsa.PublicKey], *[dsa.PublicKey], *[ecdsa.PublicKey],
-// [ed25519.PublicKey] (not a pointer), *[mldsa.PublicKey], or *[ecdh.PublicKey]
-// (for X25519). More types might be supported in the future.
+// [ed25519.PublicKey] (not a pointer), *[mldsa.PublicKey], *[ecdh.PublicKey]
+// (for X25519), *[mlkem.EncapsulationKey768], or *[mlkem.EncapsulationKey1024].
+// More types might be supported in the future.
 //
 // This kind of key is commonly encoded in PEM blocks of type "PUBLIC KEY".
 func ParsePKIXPublicKey(derBytes []byte) (pub any, err error) {
@@ -103,10 +106,10 @@ func marshalPublicKey(pub any) (publicKeyBytes []byte, publicKeyAlgorithm pkix.A
 		if !ok {
 			return nil, pkix.AlgorithmIdentifier{}, errors.New("x509: unsupported elliptic curve")
 		}
-		if !pub.Curve.IsOnCurve(pub.X, pub.Y) {
-			return nil, pkix.AlgorithmIdentifier{}, errors.New("x509: invalid elliptic curve public key")
+		publicKeyBytes, err = pub.Bytes()
+		if err != nil {
+			return nil, pkix.AlgorithmIdentifier{}, err
 		}
-		publicKeyBytes = elliptic.Marshal(pub.Curve, pub.X, pub.Y)
 		publicKeyAlgorithm.Algorithm = oidPublicKeyECDSA
 		var paramBytes []byte
 		paramBytes, err = asn1.Marshal(oid)
@@ -141,18 +144,12 @@ func marshalPublicKey(pub any) (publicKeyBytes []byte, publicKeyAlgorithm pkix.A
 			}
 			publicKeyAlgorithm.Parameters.FullBytes = paramBytes
 		}
-	case *dsa.PublicKey:
-		publicKeyAlgorithm.Algorithm = oidPublicKeyDSA
-		publicKeyBytes, err = asn1.Marshal(pub.Y)
-		if err != nil {
-			return
-		}
-		var paramBytes []byte
-		paramBytes, err = asn1.Marshal(pub.Parameters)
-		if err != nil {
-			return
-		}
-		publicKeyAlgorithm.Parameters.FullBytes = paramBytes
+	case *mlkem.EncapsulationKey768:
+		publicKeyBytes = pub.Bytes()
+		publicKeyAlgorithm.Algorithm = oidPublicKeyMLKEM768
+	case *mlkem.EncapsulationKey1024:
+		publicKeyBytes = pub.Bytes()
+		publicKeyAlgorithm.Algorithm = oidPublicKeyMLKEM1024
 	default:
 		return nil, pkix.AlgorithmIdentifier{}, fmt.Errorf("x509: unsupported public key type: %T", pub)
 	}
@@ -166,7 +163,8 @@ func marshalPublicKey(pub any) (publicKeyBytes []byte, publicKeyAlgorithm pkix.A
 //
 // The following key types are currently supported: *[rsa.PublicKey],
 // *[ecdsa.PublicKey], [ed25519.PublicKey] (not a pointer), *[mldsa.PublicKey],
-// and *[ecdh.PublicKey]. Unsupported key types result in an error.
+// *[ecdh.PublicKey], *[mlkem.EncapsulationKey768], and
+// *[mlkem.EncapsulationKey1024]. Unsupported key types result in an error.
 //
 // This kind of key is commonly encoded in PEM blocks of type "PUBLIC KEY".
 func MarshalPKIXPublicKey(pub any) ([]byte, error) {
@@ -193,11 +191,9 @@ func MarshalPKIXPublicKey(pub any) ([]byte, error) {
 // These structures reflect the ASN.1 structure of X.509 certificates.:
 
 type certificate struct {
-	Raw                asn1.RawContent
 	TBSCertificate     tbsCertificate
 	SignatureAlgorithm pkix.AlgorithmIdentifier
 	SignatureValue     asn1.BitString
-	Extensions         []pkix.Extension `asn1:"omitempty,optional,explicit,tag:3"`
 }
 
 type tbsCertificate struct {
@@ -218,12 +214,6 @@ type dsaAlgorithmParameters struct {
 	P, Q, G *big.Int
 }
 
-type dsaSignature struct {
-	R, S *big.Int
-}
-
-type ecdsaSignature dsaSignature
-
 type validity struct {
 	NotBefore, NotAfter time.Time
 }
@@ -238,8 +228,6 @@ type publicKeyInfo struct {
 type authKeyId struct {
 	Id []byte `asn1:"optional,tag:0"`
 }
-
-type SignatureAlgorithmOID asn1.ObjectIdentifier
 
 type SignatureAlgorithm int
 
@@ -276,25 +264,6 @@ func (algo SignatureAlgorithm) isRSAPSS() bool {
 	return false
 }
 
-var algoName = [...]string{
-	MD2WithRSA:       "MD2-RSA",
-	MD5WithRSA:       "MD5-RSA",
-	SHA1WithRSA:      "SHA1-RSA",
-	SHA256WithRSA:    "SHA256-RSA",
-	SHA384WithRSA:    "SHA384-RSA",
-	SHA512WithRSA:    "SHA512-RSA",
-	SHA256WithRSAPSS: "SHA256-RSAPSS",
-	SHA384WithRSAPSS: "SHA384-RSAPSS",
-	SHA512WithRSAPSS: "SHA512-RSAPSS",
-	DSAWithSHA1:      "DSA-SHA1",
-	DSAWithSHA256:    "DSA-SHA256",
-	ECDSAWithSHA1:    "ECDSA-SHA1",
-	ECDSAWithSHA256:  "ECDSA-SHA256",
-	ECDSAWithSHA384:  "ECDSA-SHA384",
-	ECDSAWithSHA512:  "ECDSA-SHA512",
-	PureEd25519:      "Ed25519",
-}
-
 func (algo SignatureAlgorithm) hashFunc() crypto.Hash {
 	for _, details := range signatureAlgorithmDetails {
 		if details.algo == algo {
@@ -311,15 +280,6 @@ func (algo SignatureAlgorithm) String() string {
 		}
 	}
 	return strconv.Itoa(int(algo))
-}
-
-var keyAlgorithmNames = []string{
-	"unknown_algorithm",
-	"RSA",
-	"DSA",
-	"ECDSA",
-	"Ed25519",
-	"X25519",
 }
 
 type PublicKeyAlgorithm int
@@ -347,11 +307,6 @@ func (algo PublicKeyAlgorithm) String() string {
 	}
 	return strconv.Itoa(int(algo))
 }
-
-// X25519PublicKey is a legacy representation of an X25519 public key as raw
-// bytes. X25519 keys are now parsed into an [*ecdh.PublicKey]; this type is
-// retained for backward compatibility with external callers.
-type X25519PublicKey []byte
 
 // OIDs for signature algorithms
 //
@@ -402,7 +357,6 @@ type X25519PublicKey []byte
 //
 //	id-Ed25519   OBJECT IDENTIFIER ::= { 1 3 101 112 }
 var (
-	oidSignatureMD2WithRSA      = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 2}
 	oidSignatureMD5WithRSA      = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 4}
 	oidSignatureSHA1WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 5}
 	oidSignatureSHA256WithRSA   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}
@@ -417,24 +371,11 @@ var (
 	oidSignatureECDSAWithSHA512 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 4}
 	oidSignatureEd25519         = asn1.ObjectIdentifier{1, 3, 101, 112}
 
-	oidSHA256 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
-	oidSHA384 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 2}
-	oidSHA512 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 3}
-
-	oidMGF1 = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 8}
-
 	// oidISOSignatureSHA1WithRSA means the same as oidSignatureSHA1WithRSA
 	// but it's specified by ISO. Microsoft's makecert.exe has been known
 	// to produce certificates with this OID.
 	oidISOSignatureSHA1WithRSA = asn1.ObjectIdentifier{1, 3, 14, 3, 2, 29}
 )
-
-// cryptoNoDigest means that the signature algorithm does not require a hash
-// digest. The distinction between cryptoNoDigest and crypto.Hash(0)
-// is purely superficial. crypto.Hash(0) is used in place of a null value
-// when hashing is not supported for the given algorithm (as in the case of
-// MD2WithRSA below).
-var cryptoNoDigest = crypto.Hash(0)
 
 var signatureAlgorithmDetails = []struct {
 	algo       SignatureAlgorithm
@@ -445,7 +386,7 @@ var signatureAlgorithmDetails = []struct {
 	hash       crypto.Hash
 	isRSAPSS   bool
 }{
-	{MD2WithRSA, "MD2-RSA", oidSignatureMD2WithRSA, asn1.NullRawValue, RSA, crypto.Hash(0), false /* no value for MD2 */},
+	{MD2WithRSA, "MD2-RSA", asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 2}, asn1.NullRawValue, RSA, crypto.MD5, false},
 	{MD5WithRSA, "MD5-RSA", oidSignatureMD5WithRSA, asn1.NullRawValue, RSA, crypto.MD5, false},
 	{SHA1WithRSA, "SHA1-RSA", oidSignatureSHA1WithRSA, asn1.NullRawValue, RSA, crypto.SHA1, false},
 	{SHA1WithRSA, "SHA1-RSA", oidISOSignatureSHA1WithRSA, asn1.NullRawValue, RSA, crypto.SHA1, false},
@@ -473,83 +414,178 @@ var emptyRawValue = asn1.RawValue{}
 // SHA256, SHA384, and SHA512 hashes as defined in RFC 3447, Appendix A.2.3.
 // The parameters contain the following values:
 //   - hashAlgorithm contains the associated hash identifier with NULL parameters
-//   - maskGenAlgorithm always contains the default mgf1SHA1 identifier
+//   - maskGenAlgorithm contains MGF1 with the associated hash identifier with NULL parameters
 //   - saltLength contains the length of the associated hash
-//   - trailerField always contains the default trailerFieldBC value
+//   - trailerField is omitted, indicating the default trailerFieldBC value
 var (
-	pssParametersSHA256 = asn1.RawValue{FullBytes: []byte{48, 52, 160, 15, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 161, 28, 48, 26, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 8, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 162, 3, 2, 1, 32}}
-	pssParametersSHA384 = asn1.RawValue{FullBytes: []byte{48, 52, 160, 15, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 161, 28, 48, 26, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 8, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 162, 3, 2, 1, 48}}
-	pssParametersSHA512 = asn1.RawValue{FullBytes: []byte{48, 52, 160, 15, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 161, 28, 48, 26, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 8, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 162, 3, 2, 1, 64}}
+	pssParametersSHA256 = asn1.RawValue{FullBytes: []byte("\x30\x34" + pssHashSHA256NULL + pssMGF1SHA256NULL + pssSalt32)}
+	pssParametersSHA384 = asn1.RawValue{FullBytes: []byte("\x30\x34" + pssHashSHA384NULL + pssMGF1SHA384NULL + pssSalt48)}
+	pssParametersSHA512 = asn1.RawValue{FullBytes: []byte("\x30\x34" + pssHashSHA512NULL + pssMGF1SHA512NULL + pssSalt64)}
 )
 
-// pssParameters reflects the parameters in an AlgorithmIdentifier that
-// specifies RSA PSS. See RFC 3447, Appendix A.2.3.
-type pssParameters struct {
-	// The following three fields are not marked as
-	// optional because the default values specify SHA-1,
-	// which is no longer suitable for use in signatures.
-	Hash         pkix.AlgorithmIdentifier `asn1:"explicit,tag:0"`
-	MGF          pkix.AlgorithmIdentifier `asn1:"explicit,tag:1"`
-	SaltLength   int                      `asn1:"explicit,tag:2"`
-	TrailerField int                      `asn1:"optional,explicit,tag:3,default:1"`
+// DER fragments of RSASSA-PSS-params (RFC 4055, Section 3.1).
+const (
+	pssNULL = "\x05\x00"
+
+	// RFC 4055, Section 2.1 and 2.2
+	//
+	//	id-mgf1  OBJECT IDENTIFIER  ::=  { pkcs-1 8 }
+	//
+	//	id-sha256  OBJECT IDENTIFIER  ::=  { joint-iso-itu-t(2)
+	//		country(16) us(840) organization(1) gov(101)
+	//		csor(3) nistalgorithm(4) hashalgs(2) 1 }
+	//
+	//	id-sha384  OBJECT IDENTIFIER  ::=  { joint-iso-itu-t(2)
+	//		country(16) us(840) organization(1) gov(101)
+	//		csor(3) nistalgorithm(4) hashalgs(2) 2 }
+	//
+	//	id-sha512  OBJECT IDENTIFIER  ::=  { joint-iso-itu-t(2)
+	//		country(16) us(840) organization(1) gov(101)
+	//		csor(3) nistalgorithm(4) hashalgs(2) 3 }
+	pssOIDMGF1   = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08"
+	pssOIDSHA256 = "\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01"
+	pssOIDSHA384 = "\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02"
+	pssOIDSHA512 = "\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03"
+
+	// hashAlgorithm [0] HashAlgorithm, with NULL or absent parameters.
+	pssHashNULLPrefix   = "\xa0\x0f\x30\x0d"
+	pssHashAbsentPrefix = "\xa0\x0d\x30\x0b"
+	pssHashSHA256NULL   = pssHashNULLPrefix + pssOIDSHA256 + pssNULL
+	pssHashSHA256Absent = pssHashAbsentPrefix + pssOIDSHA256
+	pssHashSHA384NULL   = pssHashNULLPrefix + pssOIDSHA384 + pssNULL
+	pssHashSHA384Absent = pssHashAbsentPrefix + pssOIDSHA384
+	pssHashSHA512NULL   = pssHashNULLPrefix + pssOIDSHA512 + pssNULL
+	pssHashSHA512Absent = pssHashAbsentPrefix + pssOIDSHA512
+
+	// maskGenAlgorithm [1] MaskGenAlgorithm, MGF1 with a HashAlgorithm with
+	// NULL or absent parameters.
+	pssMGF1NULLPrefix   = "\xa1\x1c\x30\x1a" + pssOIDMGF1 + "\x30\x0d"
+	pssMGF1AbsentPrefix = "\xa1\x1a\x30\x18" + pssOIDMGF1 + "\x30\x0b"
+	pssMGF1SHA256NULL   = pssMGF1NULLPrefix + pssOIDSHA256 + pssNULL
+	pssMGF1SHA256Absent = pssMGF1AbsentPrefix + pssOIDSHA256
+	pssMGF1SHA384NULL   = pssMGF1NULLPrefix + pssOIDSHA384 + pssNULL
+	pssMGF1SHA384Absent = pssMGF1AbsentPrefix + pssOIDSHA384
+	pssMGF1SHA512NULL   = pssMGF1NULLPrefix + pssOIDSHA512 + pssNULL
+	pssMGF1SHA512Absent = pssMGF1AbsentPrefix + pssOIDSHA512
+
+	// saltLength [2] INTEGER.
+	pssSaltPrefix = "\xa2\x03\x02\x01"
+	pssSalt32     = pssSaltPrefix + "\x20"
+	pssSalt48     = pssSaltPrefix + "\x30"
+	pssSalt64     = pssSaltPrefix + "\x40"
+
+	// trailerField [3] INTEGER, explicitly encoded with its DEFAULT value.
+	pssTrailer = "\xa3\x03\x02\x01\x01"
+)
+
+// acceptablePSSParametersEncodings lists every RSASSA-PSS-params encoding
+// accepted when parsing a signature AlgorithmIdentifier.
+//
+// PSS is greatly overburdened with options. These force them into three
+// buckets by requiring that the MGF1 hash function always match the message
+// hash function (as recommended in RFC 3447, Section 8.1), that the salt length
+// matches the hash length, and that the trailer field has the default value.
+//
+// RFC 4055, Section 2.1 requires accepting both NULL and absent parameters in
+// the hash AlgorithmIdentifiers, and RFC 4055, Section 3.1 requires accepting
+// both an absent and an explicitly encoded trailerField, so each bucket has
+// eight encodings. The first one of each bucket is the DER encoding generated
+// by this package.
+var acceptablePSSParametersEncodings = []struct {
+	algo   SignatureAlgorithm
+	params string
+}{
+	{SHA256WithRSAPSS, "\x30\x34" + pssHashSHA256NULL + pssMGF1SHA256NULL + pssSalt32},
+	{SHA256WithRSAPSS, "\x30\x32" + pssHashSHA256NULL + pssMGF1SHA256Absent + pssSalt32},
+	{SHA256WithRSAPSS, "\x30\x32" + pssHashSHA256Absent + pssMGF1SHA256NULL + pssSalt32},
+	{SHA256WithRSAPSS, "\x30\x30" + pssHashSHA256Absent + pssMGF1SHA256Absent + pssSalt32},
+	{SHA256WithRSAPSS, "\x30\x39" + pssHashSHA256NULL + pssMGF1SHA256NULL + pssSalt32 + pssTrailer},
+	{SHA256WithRSAPSS, "\x30\x37" + pssHashSHA256NULL + pssMGF1SHA256Absent + pssSalt32 + pssTrailer},
+	{SHA256WithRSAPSS, "\x30\x37" + pssHashSHA256Absent + pssMGF1SHA256NULL + pssSalt32 + pssTrailer},
+	{SHA256WithRSAPSS, "\x30\x35" + pssHashSHA256Absent + pssMGF1SHA256Absent + pssSalt32 + pssTrailer},
+
+	{SHA384WithRSAPSS, "\x30\x34" + pssHashSHA384NULL + pssMGF1SHA384NULL + pssSalt48},
+	{SHA384WithRSAPSS, "\x30\x32" + pssHashSHA384NULL + pssMGF1SHA384Absent + pssSalt48},
+	{SHA384WithRSAPSS, "\x30\x32" + pssHashSHA384Absent + pssMGF1SHA384NULL + pssSalt48},
+	{SHA384WithRSAPSS, "\x30\x30" + pssHashSHA384Absent + pssMGF1SHA384Absent + pssSalt48},
+	{SHA384WithRSAPSS, "\x30\x39" + pssHashSHA384NULL + pssMGF1SHA384NULL + pssSalt48 + pssTrailer},
+	{SHA384WithRSAPSS, "\x30\x37" + pssHashSHA384NULL + pssMGF1SHA384Absent + pssSalt48 + pssTrailer},
+	{SHA384WithRSAPSS, "\x30\x37" + pssHashSHA384Absent + pssMGF1SHA384NULL + pssSalt48 + pssTrailer},
+	{SHA384WithRSAPSS, "\x30\x35" + pssHashSHA384Absent + pssMGF1SHA384Absent + pssSalt48 + pssTrailer},
+
+	{SHA512WithRSAPSS, "\x30\x34" + pssHashSHA512NULL + pssMGF1SHA512NULL + pssSalt64},
+	{SHA512WithRSAPSS, "\x30\x32" + pssHashSHA512NULL + pssMGF1SHA512Absent + pssSalt64},
+	{SHA512WithRSAPSS, "\x30\x32" + pssHashSHA512Absent + pssMGF1SHA512NULL + pssSalt64},
+	{SHA512WithRSAPSS, "\x30\x30" + pssHashSHA512Absent + pssMGF1SHA512Absent + pssSalt64},
+	{SHA512WithRSAPSS, "\x30\x39" + pssHashSHA512NULL + pssMGF1SHA512NULL + pssSalt64 + pssTrailer},
+	{SHA512WithRSAPSS, "\x30\x37" + pssHashSHA512NULL + pssMGF1SHA512Absent + pssSalt64 + pssTrailer},
+	{SHA512WithRSAPSS, "\x30\x37" + pssHashSHA512Absent + pssMGF1SHA512NULL + pssSalt64 + pssTrailer},
+	{SHA512WithRSAPSS, "\x30\x35" + pssHashSHA512Absent + pssMGF1SHA512Absent + pssSalt64 + pssTrailer},
 }
 
 func getSignatureAlgorithmFromAI(ai pkix.AlgorithmIdentifier) SignatureAlgorithm {
-	if ai.Algorithm.Equal(oidSignatureEd25519) ||
-		ai.Algorithm.Equal(oidPublicKeyMLDSA44) ||
-		ai.Algorithm.Equal(oidPublicKeyMLDSA65) ||
-		ai.Algorithm.Equal(oidPublicKeyMLDSA87) {
-		// RFC 8410, Section 3
-		// > For all of the OIDs, the parameters MUST be absent.
-		// RFC 9881, Section 2
-		// > The contents of the parameters component for each algorithm MUST be absent.
-		if len(ai.Parameters.FullBytes) != 0 {
+	switch params := ai.Parameters.FullBytes; {
+	// RFC 8410, Section 3
+	// > For all of the OIDs, the parameters MUST be absent.
+	case ai.Algorithm.Equal(oidSignatureEd25519):
+		if len(params) != 0 {
+			return UnknownSignatureAlgorithm
+		}
+
+	// RFC 9881, Section 2
+	// > The contents of the parameters component for each algorithm MUST be absent.
+	case ai.Algorithm.Equal(oidPublicKeyMLDSA44),
+		ai.Algorithm.Equal(oidPublicKeyMLDSA65),
+		ai.Algorithm.Equal(oidPublicKeyMLDSA87):
+		if len(params) != 0 {
+			return UnknownSignatureAlgorithm
+		}
+
+	// RFC 3279, Section 2.2.2 and RFC 5758, Section 3.1
+	// > the encoding SHALL omit the parameters field
+	case ai.Algorithm.Equal(oidSignatureDSAWithSHA1),
+		ai.Algorithm.Equal(oidSignatureDSAWithSHA256):
+		if len(params) != 0 {
+			return UnknownSignatureAlgorithm
+		}
+
+	// RFC 3279, Section 2.2.3 and RFC 5758, Section 3.2 require omitting the
+	// parameters field for ECDSA, however we allow ASN.1 NULL for compatibility
+	// with deployed hardware/firmware certificates (such as older MbedTLS
+	// firmware and Supermicro BMC platform certificates) and enterprise PKI
+	// implementations (such as Venafi CSRs). See #83468.
+	case ai.Algorithm.Equal(oidSignatureECDSAWithSHA1),
+		ai.Algorithm.Equal(oidSignatureECDSAWithSHA256),
+		ai.Algorithm.Equal(oidSignatureECDSAWithSHA384),
+		ai.Algorithm.Equal(oidSignatureECDSAWithSHA512):
+		if len(params) != 0 && !bytes.Equal(params, asn1.NullBytes) {
+			return UnknownSignatureAlgorithm
+		}
+
+	// RSA PSS is special because it encodes the actual algorithm in the
+	// Parameters, which in turn can be encoded in a myriad of ways.
+	case ai.Algorithm.Equal(oidSignatureRSAPSS):
+		for _, enc := range acceptablePSSParametersEncodings {
+			if string(params) == enc.params {
+				return enc.algo
+			}
+		}
+		return UnknownSignatureAlgorithm
+
+	// RFC 4055, Section 5 (and similarly RFC 3279, Section 2.2.1)
+	// > When any of these four object identifiers appears within an
+	// > AlgorithmIdentifier, the parameters MUST be NULL.  Implementations MUST
+	// > accept the parameters being absent as well as present.
+	default:
+		if len(params) != 0 && !bytes.Equal(params, asn1.NullBytes) {
 			return UnknownSignatureAlgorithm
 		}
 	}
 
-	if !ai.Algorithm.Equal(oidSignatureRSAPSS) {
-		for _, details := range signatureAlgorithmDetails {
-			if ai.Algorithm.Equal(details.oid) {
-				return details.algo
-			}
+	for _, details := range signatureAlgorithmDetails {
+		if ai.Algorithm.Equal(details.oid) {
+			return details.algo
 		}
-		return UnknownSignatureAlgorithm
-	}
-
-	// RSA PSS is special because it encodes important parameters
-	// in the Parameters.
-
-	var params pssParameters
-	if _, err := asn1.Unmarshal(ai.Parameters.FullBytes, &params); err != nil {
-		return UnknownSignatureAlgorithm
-	}
-
-	var mgf1HashFunc pkix.AlgorithmIdentifier
-	if _, err := asn1.Unmarshal(params.MGF.Parameters.FullBytes, &mgf1HashFunc); err != nil {
-		return UnknownSignatureAlgorithm
-	}
-
-	// PSS is greatly overburdened with options. This code forces them into
-	// three buckets by requiring that the MGF1 hash function always match the
-	// message hash function (as recommended in RFC 3447, Section 8.1), that the
-	// salt length matches the hash length, and that the trailer field has the
-	// default value.
-	if (len(params.Hash.Parameters.FullBytes) != 0 && !bytes.Equal(params.Hash.Parameters.FullBytes, asn1.NullBytes)) ||
-		!params.MGF.Algorithm.Equal(oidMGF1) ||
-		!mgf1HashFunc.Algorithm.Equal(params.Hash.Algorithm) ||
-		(len(mgf1HashFunc.Parameters.FullBytes) != 0 && !bytes.Equal(mgf1HashFunc.Parameters.FullBytes, asn1.NullBytes)) ||
-		params.TrailerField != 1 {
-		return UnknownSignatureAlgorithm
-	}
-
-	switch {
-	case params.Hash.Algorithm.Equal(oidSHA256) && params.SaltLength == 32:
-		return SHA256WithRSAPSS
-	case params.Hash.Algorithm.Equal(oidSHA384) && params.SaltLength == 48:
-		return SHA384WithRSAPSS
-	case params.Hash.Algorithm.Equal(oidSHA512) && params.SaltLength == 64:
-		return SHA512WithRSAPSS
 	}
 
 	return UnknownSignatureAlgorithm
@@ -594,6 +630,17 @@ var (
 	oidPublicKeyMLDSA44 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 17}
 	oidPublicKeyMLDSA65 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}
 	oidPublicKeyMLDSA87 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 19}
+	// RFC 9935, Section 3
+	//
+	//	id-alg-ml-kem-768  OBJECT IDENTIFIER ::= { joint-iso-itu-t(2)
+	//		country(16) us(840) organization(1) gov(101) csor(3)
+	//		nistAlgorithm(4) kems(4) id-alg-ml-kem-768(2) }
+	//
+	//	id-alg-ml-kem-1024 OBJECT IDENTIFIER ::= { joint-iso-itu-t(2)
+	//		country(16) us(840) organization(1) gov(101) csor(3)
+	//		nistAlgorithm(4) kems(4) id-alg-ml-kem-1024(3) }
+	oidPublicKeyMLKEM768  = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 4, 2}
+	oidPublicKeyMLKEM1024 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 4, 3}
 )
 
 // getPublicKeyAlgorithmFromOID returns the exposed PublicKeyAlgorithm
@@ -642,14 +689,6 @@ var (
 	oidNamedCurveP256 = asn1.ObjectIdentifier{1, 2, 840, 10045, 3, 1, 7}
 	oidNamedCurveP384 = asn1.ObjectIdentifier{1, 3, 132, 0, 34}
 	oidNamedCurveP521 = asn1.ObjectIdentifier{1, 3, 132, 0, 35}
-)
-
-// https://datatracker.ietf.org/doc/draft-ietf-curdle-pkix/?include_text=1
-// id-X25519    OBJECT IDENTIFIER ::= { 1 3 101 110 }
-// id-Ed25519   OBJECT IDENTIFIER ::= { 1 3 101 112 }
-var (
-	oidKeyX25519  = asn1.ObjectIdentifier{1, 3, 101, 110}
-	oidKeyEd25519 = asn1.ObjectIdentifier{1, 3, 101, 112}
 )
 
 func namedCurveFromOID(oid asn1.ObjectIdentifier) elliptic.Curve {
@@ -724,16 +763,18 @@ func oidFromMLDSAParameters(params mldsa.Parameters) (asn1.ObjectIdentifier, boo
 // a bitmap of the KeyUsage* constants.
 type KeyUsage int
 
+//go:generate stringer -linecomment -type=KeyUsage,ExtKeyUsage -output=x509_string.go
+
 const (
-	KeyUsageDigitalSignature KeyUsage = 1 << iota
-	KeyUsageContentCommitment
-	KeyUsageKeyEncipherment
-	KeyUsageDataEncipherment
-	KeyUsageKeyAgreement
-	KeyUsageCertSign
-	KeyUsageCRLSign
-	KeyUsageEncipherOnly
-	KeyUsageDecipherOnly
+	KeyUsageDigitalSignature  KeyUsage = 1 << iota // digitalSignature
+	KeyUsageContentCommitment                      // contentCommitment
+	KeyUsageKeyEncipherment                        // keyEncipherment
+	KeyUsageDataEncipherment                       // dataEncipherment
+	KeyUsageKeyAgreement                           // keyAgreement
+	KeyUsageCertSign                               // keyCertSign
+	KeyUsageCRLSign                                // cRLSign
+	KeyUsageEncipherOnly                           // encipherOnly
+	KeyUsageDecipherOnly                           // decipherOnly
 )
 
 // RFC 5280, 4.2.1.12  Extended Key Usage
@@ -748,7 +789,8 @@ const (
 //	id-kp-emailProtection        OBJECT IDENTIFIER ::= { id-kp 4 }
 //	id-kp-timeStamping           OBJECT IDENTIFIER ::= { id-kp 8 }
 //	id-kp-OCSPSigning            OBJECT IDENTIFIER ::= { id-kp 9 }
-/*
+//
+// https://www.iana.org/assignments/smi-numbers/smi-numbers.xhtml#smi-numbers-1.3.6.1.5.5.7.3
 var (
 	oidExtKeyUsageAny                            = asn1.ObjectIdentifier{2, 5, 29, 37, 0}
 	oidExtKeyUsageServerAuth                     = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 3, 1}
@@ -765,30 +807,27 @@ var (
 	oidExtKeyUsageMicrosoftCommercialCodeSigning = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 311, 2, 1, 22}
 	oidExtKeyUsageMicrosoftKernelCodeSigning     = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 311, 61, 1, 1}
 )
-*/
 
 // ExtKeyUsage represents an extended set of actions that are valid for a given key.
 // Each of the ExtKeyUsage* constants define a unique action.
 type ExtKeyUsage int
 
-/*
 const (
-	ExtKeyUsageAny ExtKeyUsage = iota
-	ExtKeyUsageServerAuth
-	ExtKeyUsageClientAuth
-	ExtKeyUsageCodeSigning
-	ExtKeyUsageEmailProtection
-	ExtKeyUsageIPSECEndSystem
-	ExtKeyUsageIPSECTunnel
-	ExtKeyUsageIPSECUser
-	ExtKeyUsageTimeStamping
-	ExtKeyUsageOCSPSigning
-	ExtKeyUsageMicrosoftServerGatedCrypto
-	ExtKeyUsageNetscapeServerGatedCrypto
-	ExtKeyUsageMicrosoftCommercialCodeSigning
-	ExtKeyUsageMicrosoftKernelCodeSigning
+	ExtKeyUsageAny                            ExtKeyUsage = iota // anyExtendedKeyUsage
+	ExtKeyUsageServerAuth                                        // serverAuth
+	ExtKeyUsageClientAuth                                        // clientAuth
+	ExtKeyUsageCodeSigning                                       // codeSigning
+	ExtKeyUsageEmailProtection                                   // emailProtection
+	ExtKeyUsageIPSECEndSystem                                    // ipsecEndSystem
+	ExtKeyUsageIPSECTunnel                                       // ipsecTunnel
+	ExtKeyUsageIPSECUser                                         // ipsecUser
+	ExtKeyUsageTimeStamping                                      // timeStamping
+	ExtKeyUsageOCSPSigning                                       // OCSPSigning
+	ExtKeyUsageMicrosoftServerGatedCrypto                        // msSGC
+	ExtKeyUsageNetscapeServerGatedCrypto                         // nsSGC
+	ExtKeyUsageMicrosoftCommercialCodeSigning                    // msCodeCom
+	ExtKeyUsageMicrosoftKernelCodeSigning                        // msKernelCode
 )
-*/
 
 // extKeyUsageOIDs contains the mapping between an ExtKeyUsage and its OID.
 var extKeyUsageOIDs = []struct {
@@ -811,28 +850,6 @@ var extKeyUsageOIDs = []struct {
 	{ExtKeyUsageMicrosoftKernelCodeSigning, oidExtKeyUsageMicrosoftKernelCodeSigning},
 }
 
-// TODO: slight differences in case in some names. Should be easy to align with stdlib.
-// leaving for now to not break compatibility
-
-// extKeyUsageOIDs contains the mapping between an ExtKeyUsage and its OID.
-var nativeExtKeyUsageOIDs = []struct {
-	extKeyUsage ExtKeyUsage
-	oid         asn1.ObjectIdentifier
-}{
-	{ExtKeyUsageAny, oidExtKeyUsageAny},
-	{ExtKeyUsageServerAuth, oidExtKeyUsageServerAuth},
-	{ExtKeyUsageClientAuth, oidExtKeyUsageClientAuth},
-	{ExtKeyUsageCodeSigning, oidExtKeyUsageCodeSigning},
-	{ExtKeyUsageEmailProtection, oidExtKeyUsageEmailProtection},
-	{ExtKeyUsageIpsecEndSystem, oidExtKeyUsageIpsecEndSystem},
-	{ExtKeyUsageIpsecTunnel, oidExtKeyUsageIpsecTunnel},
-	{ExtKeyUsageIpsecUser, oidExtKeyUsageIpsecUser},
-	{ExtKeyUsageTimeStamping, oidExtKeyUsageTimeStamping},
-	{ExtKeyUsageOcspSigning, oidExtKeyUsageOcspSigning},
-	{ExtKeyUsageMicrosoftServerGatedCrypto, oidExtKeyUsageMicrosoftServerGatedCrypto},
-	{ExtKeyUsageNetscapeServerGatedCrypto, oidExtKeyUsageNetscapeServerGatedCrypto},
-}
-
 func extKeyUsageFromOID(oid asn1.ObjectIdentifier) (eku ExtKeyUsage, ok bool) {
 	for _, pair := range extKeyUsageOIDs {
 		if oid.Equal(pair.oid) {
@@ -851,6 +868,19 @@ func oidFromExtKeyUsage(eku ExtKeyUsage) (oid asn1.ObjectIdentifier, ok bool) {
 	return
 }
 
+// OID returns the ASN.1 object identifier of the EKU.
+func (eku ExtKeyUsage) OID() OID {
+	asn1OID, ok := oidFromExtKeyUsage(eku)
+	if !ok {
+		panic("x509: internal error: known ExtKeyUsage has no OID")
+	}
+	oid, err := OIDFromASN1OID(asn1OID)
+	if err != nil {
+		panic("x509: internal error: known ExtKeyUsage has invalid OID")
+	}
+	return oid
+}
+
 // A Certificate represents an X.509 certificate.
 type Certificate struct {
 	Raw                     []byte // Complete ASN.1 DER content (certificate, signature algorithm and signature).
@@ -860,42 +890,26 @@ type Certificate struct {
 	RawIssuer               []byte // DER encoded Issuer
 	RawSignatureAlgorithm   []byte // DER encoded AlgorithmIdentifier
 
-	Signature          []byte
-	SignatureAlgorithm SignatureAlgorithm
-
-	SelfSigned bool
-
+	Signature             []byte
+	SignatureAlgorithm    SignatureAlgorithm
 	SignatureAlgorithmOID asn1.ObjectIdentifier
+	PublicKeyAlgorithmOID asn1.ObjectIdentifier
 
 	PublicKeyAlgorithm PublicKeyAlgorithm
 	PublicKey          any
-
-	PublicKeyAlgorithmOID asn1.ObjectIdentifier
 
 	Version             int
 	SerialNumber        *big.Int
 	Issuer              pkix.Name
 	Subject             pkix.Name
 	NotBefore, NotAfter time.Time // Validity bounds.
-	ValidityPeriod      int
 	KeyUsage            KeyUsage
-
-	IssuerUniqueId  asn1.BitString
-	SubjectUniqueId asn1.BitString
 
 	// Extensions contains raw X.509 extensions. When parsing certificates,
 	// this can be used to extract non-critical extensions that are not
 	// parsed by this package. When marshaling certificates, the Extensions
 	// field is ignored, see ExtraExtensions.
 	Extensions []pkix.Extension
-
-	// ExtensionsMap contains raw x.509 extensions keyed by OID (in string
-	// representation). It allows fast membership testing of specific OIDs. Like
-	// the Extensions field this field is ignored when marshaling certificates. If
-	// multiple extensions with the same OID are present only the last
-	// pkix.Extension will be in this map. Consult the `Extensions` slice when it
-	// is required to process all extensions including duplicates.
-	ExtensionsMap map[string]pkix.Extension
 
 	// ExtraExtensions contains extensions to be copied, raw, into any
 	// marshaled certificates. Values override any extensions that would
@@ -953,56 +967,63 @@ type Certificate struct {
 	DNSNames       []string
 	EmailAddresses []string
 	IPAddresses    []net.IP
-	OtherNames     []pkix.OtherName
+	URIs           []*url.URL
 	DirectoryNames []pkix.Name
 	EDIPartyNames  []pkix.EDIPartyName
-	URIs           []string
+	OtherNames     []pkix.OtherName
 	RegisteredIDs  []asn1.ObjectIdentifier
 
-	// Issuer Alternative Name values
-	IANOtherNames     []pkix.OtherName
-	IANDNSNames       []string
-	IANEmailAddresses []string
 	IANDirectoryNames []pkix.Name
 	IANEDIPartyNames  []pkix.EDIPartyName
-	IANURIs           []string
+	IANDNSNames       []string
+	IANEmailAddresses []string
 	IANIPAddresses    []net.IP
+	IANOtherNames     []pkix.OtherName
 	IANRegisteredIDs  []asn1.ObjectIdentifier
+	IANURIs           []*url.URL
 
-	// Certificate Policies values
-	QualifierId          [][]asn1.ObjectIdentifier
-	CPSuri               [][]string
-	ExplicitTexts        [][]asn1.RawValue
-	NoticeRefOrgnization [][]asn1.RawValue
-	NoticeRefNumbers     [][]NoticeNumber
-
-	ParsedExplicitTexts         [][]string
-	ParsedNoticeRefOrganization [][]string
-
-	UserNotices [][]UserNotice
+	NoticeRefNumbers [][]NoticeNumber
+	UserNotices      [][]UserNotice
 
 	// Name constraints
 	PermittedDNSDomainsCritical bool // if true then the name constraints are marked critical.
 	PermittedDNSDomains         []string
 	ExcludedDNSDomains          []string
+	PermittedIPRanges           []*net.IPNet
+	ExcludedIPRanges            []*net.IPNet
 	PermittedEmailAddresses     []string
 	ExcludedEmailAddresses      []string
 	PermittedURIDomains         []string
 	ExcludedURIDomains          []string
-	PermittedIPRanges           []*net.IPNet
-	ExcludedIPRanges            []*net.IPNet
 	PermittedDirectoryNames     []pkix.Name
 	ExcludedDirectoryNames      []pkix.Name
 	PermittedEdiPartyNames      []pkix.EDIPartyName
 	ExcludedEdiPartyNames       []pkix.EDIPartyName
 	PermittedRegisteredIDs      []asn1.ObjectIdentifier
 	ExcludedRegisteredIDs       []asn1.ObjectIdentifier
-	PermittedX400Addresses      []string
-	ExcludedX400Addresses       []string
 
-	// FailedToParseNames contains values that are failed to parse,
-	// without returning an error.
-	FailedToParseNames []asn1.RawValue
+	QualifierId                 [][]asn1.ObjectIdentifier
+	CPSuri                      [][]string
+	ParsedExplicitTexts         [][]string
+	ParsedNoticeRefOrganization [][]string
+
+	SignedCertificateTimestampList []*ct.SignedCertificateTimestamp
+	CABFOrganizationIdentifier     *CABFOrganizationIdentifier
+	ValidationLevel                CertValidationLevel
+	ValidityPeriod                 int
+	FingerprintMD5                 CertificateFingerprint
+	FingerprintSHA1                CertificateFingerprint
+	FingerprintSHA256              CertificateFingerprint
+	FingerprintNoCT                CertificateFingerprint
+	SPKIFingerprint                CertificateFingerprint
+	SPKISubjectFingerprint         CertificateFingerprint
+	TBSCertificateFingerprint      CertificateFingerprint
+	IsPrecert                      bool
+	ValidSignature                 bool
+	SelfSigned                     bool
+
+	QCStatements          *QCStatements
+	TorServiceDescriptors []*TorServiceDescriptorHash
 
 	// CRL Distribution Points
 	CRLDistributionPoints []string
@@ -1012,101 +1033,89 @@ type Certificate struct {
 	// cannot be represented by asn1.ObjectIdentifier, it will not be included in
 	// PolicyIdentifiers, but will be present in Policies, which contains all parsed
 	// policy OIDs.
+	// See CreateCertificate for context about how this field and the Policies field
+	// interact.
 	PolicyIdentifiers []asn1.ObjectIdentifier
-	ValidationLevel   CertValidationLevel
-
-	// Fingerprints
-	FingerprintMD5    CertificateFingerprint
-	FingerprintSHA1   CertificateFingerprint
-	FingerprintSHA256 CertificateFingerprint
-	FingerprintNoCT   CertificateFingerprint
-
-	// SPKI
-	SPKIFingerprint           CertificateFingerprint
-	SPKISubjectFingerprint    CertificateFingerprint
-	TBSCertificateFingerprint CertificateFingerprint
-
-	IsPrecert bool
-
-	// ValidSignature is true if the certificate was signed by any roots or
-	// intermediates given in a call to (*Certificate).Verify().
-	ValidSignature bool
-
-	// CT
-	SignedCertificateTimestampList []*ct.SignedCertificateTimestamp
-
-	// QWACS
-	CABFOrganizationIdentifier *CABFOrganizationIdentifier
-	QCStatements               *QCStatements
-
-	// Used to speed up the zlint checks. Populated by the GetParsedDNSNames method.
-	parsedDNSNames []ParsedDomainName
-	// Used to speed up the zlint checks. Populated by the GetParsedCommonName method
-	parsedCommonName *ParsedDomainName
-
-	// CAB Forum Tor Service Descriptor Hash Extensions (see EV Guidelines
-	// Appendix F)
-	TorServiceDescriptors []*TorServiceDescriptorHash
 
 	// Policies contains all policy identifiers included in the certificate.
+	// See CreateCertificate for context about how this field and the PolicyIdentifiers field
+	// interact.
 	// In Go 1.22, encoding/gob cannot handle and ignores this field.
 	Policies []OID
 
-	// PermissiveErrors is a list of errors encountered that were ignored
-	PermissiveErrors []error
+	// InhibitAnyPolicy and InhibitAnyPolicyZero indicate the presence and value
+	// of the inhibitAnyPolicy extension.
+	//
+	// The value of InhibitAnyPolicy indicates the number of additional
+	// certificates in the path after this certificate that may use the
+	// anyPolicy policy OID to indicate a match with any other policy.
+	//
+	// When parsing a certificate, a positive non-zero InhibitAnyPolicy means
+	// that the field was specified, -1 means it was unset, and
+	// InhibitAnyPolicyZero being true mean that the field was explicitly set to
+	// zero. The case of InhibitAnyPolicy==0 with InhibitAnyPolicyZero==false
+	// should be treated equivalent to -1 (unset).
+	InhibitAnyPolicy int
+	// InhibitAnyPolicyZero indicates that InhibitAnyPolicy==0 should be
+	// interpreted as an actual maximum path length of zero. Otherwise, that
+	// combination is interpreted as InhibitAnyPolicy not being set.
+	InhibitAnyPolicyZero bool
+
+	// InhibitPolicyMapping and InhibitPolicyMappingZero indicate the presence
+	// and value of the inhibitPolicyMapping field of the policyConstraints
+	// extension.
+	//
+	// The value of InhibitPolicyMapping indicates the number of additional
+	// certificates in the path after this certificate that may use policy
+	// mapping.
+	//
+	// When parsing a certificate, a positive non-zero InhibitPolicyMapping
+	// means that the field was specified, -1 means it was unset, and
+	// InhibitPolicyMappingZero being true mean that the field was explicitly
+	// set to zero. The case of InhibitPolicyMapping==0 with
+	// InhibitPolicyMappingZero==false should be treated equivalent to -1
+	// (unset).
+	InhibitPolicyMapping int
+	// InhibitPolicyMappingZero indicates that InhibitPolicyMapping==0 should be
+	// interpreted as an actual maximum path length of zero. Otherwise, that
+	// combination is interpreted as InhibitAnyPolicy not being set.
+	InhibitPolicyMappingZero bool
+
+	// RequireExplicitPolicy and RequireExplicitPolicyZero indicate the presence
+	// and value of the requireExplicitPolicy field of the policyConstraints
+	// extension.
+	//
+	// The value of RequireExplicitPolicy indicates the number of additional
+	// certificates in the path after this certificate before an explicit policy
+	// is required for the rest of the path. When an explicit policy is required,
+	// each subsequent certificate in the path must contain a required policy OID,
+	// or a policy OID which has been declared as equivalent through the policy
+	// mapping extension.
+	//
+	// When parsing a certificate, a positive non-zero RequireExplicitPolicy
+	// means that the field was specified, -1 means it was unset, and
+	// RequireExplicitPolicyZero being true mean that the field was explicitly
+	// set to zero. The case of RequireExplicitPolicy==0 with
+	// RequireExplicitPolicyZero==false should be treated equivalent to -1
+	// (unset).
+	RequireExplicitPolicy int
+	// RequireExplicitPolicyZero indicates that RequireExplicitPolicy==0 should be
+	// interpreted as an actual maximum path length of zero. Otherwise, that
+	// combination is interpreted as InhibitAnyPolicy not being set.
+	RequireExplicitPolicyZero bool
+
+	// PolicyMappings contains a list of policy mappings included in the certificate.
+	PolicyMappings []PolicyMapping
 }
 
-// ParsedDomainName is a structure holding a parsed domain name (CommonName or
-// DNS SAN) and a parsing error.
-type ParsedDomainName struct {
-	DomainString string
-	ParsedDomain *publicsuffix.DomainName
-	ParseError   error
-}
-
-// GetParsedDNSNames returns a list of parsed SAN DNS names. It is used to cache the parsing result and
-// speed up zlint linters. If invalidateCache is true, then the cache is repopulated with current list of string from
-// Certificate.DNSNames. This parameter should always be false, unless the Certificate.DNSNames have been modified
-// after calling GetParsedDNSNames the previous time.
-func (c *Certificate) GetParsedDNSNames(invalidateCache bool) []ParsedDomainName {
-	if c.parsedDNSNames != nil && !invalidateCache {
-		return c.parsedDNSNames
-	}
-	c.parsedDNSNames = make([]ParsedDomainName, len(c.DNSNames))
-
-	for i := range c.DNSNames {
-		parsedDomain, parseError := publicsuffix.ParseFromListWithOptions(publicsuffix.DefaultList,
-			c.DNSNames[i],
-			&publicsuffix.FindOptions{IgnorePrivate: true, DefaultRule: publicsuffix.DefaultRule})
-
-		c.parsedDNSNames[i].DomainString = c.DNSNames[i]
-		c.parsedDNSNames[i].ParsedDomain = parsedDomain
-		c.parsedDNSNames[i].ParseError = parseError
-	}
-
-	return c.parsedDNSNames
-}
-
-// GetParsedCommonName returns parsed subject CommonName. It is used to cache the parsing result and
-// speed up zlint linters. If invalidateCache is true, then the cache is repopulated with current subject CommonName.
-// This parameter should always be false, unless the Certificate.Subject.CommonName have been modified
-// after calling GetParsedSubjectCommonName the previous time.
-func (c *Certificate) GetParsedSubjectCommonName(invalidateCache bool) ParsedDomainName {
-	if c.parsedCommonName != nil && !invalidateCache {
-		return *c.parsedCommonName
-	}
-
-	parsedDomain, parseError := publicsuffix.ParseFromListWithOptions(publicsuffix.DefaultList,
-		c.Subject.CommonName,
-		&publicsuffix.FindOptions{IgnorePrivate: true, DefaultRule: publicsuffix.DefaultRule})
-
-	c.parsedCommonName = &ParsedDomainName{
-		DomainString: c.Subject.CommonName,
-		ParsedDomain: parsedDomain,
-		ParseError:   parseError,
-	}
-
-	return *c.parsedCommonName
+// PolicyMapping represents a policy mapping entry in the policyMappings extension.
+type PolicyMapping struct {
+	// IssuerDomainPolicy contains a policy OID the issuing certificate considers
+	// equivalent to SubjectDomainPolicy in the subject certificate.
+	IssuerDomainPolicy OID
+	// SubjectDomainPolicy contains a OID the issuing certificate considers
+	// equivalent to IssuerDomainPolicy in the subject certificate.
+	SubjectDomainPolicy OID
 }
 
 // ErrUnsupportedAlgorithm results from attempting to perform an operation that
@@ -1115,18 +1124,10 @@ var ErrUnsupportedAlgorithm = errors.New("x509: cannot verify signature: algorit
 
 // An InsecureAlgorithmError indicates that the [SignatureAlgorithm] used to
 // generate the signature is not secure, and the signature has been rejected.
-//
-// To temporarily restore support for SHA-1 signatures, include the value
-// "x509sha1=1" in the GODEBUG environment variable. Note that this option will
-// be removed in a future release.
 type InsecureAlgorithmError SignatureAlgorithm
 
 func (e InsecureAlgorithmError) Error() string {
-	var override string
-	if SignatureAlgorithm(e) == SHA1WithRSA || SignatureAlgorithm(e) == ECDSAWithSHA1 {
-		override = " (temporarily override with GODEBUG=x509sha1=1)"
-	}
-	return fmt.Sprintf("x509: cannot verify signature: insecure algorithm %v", SignatureAlgorithm(e)) + override
+	return fmt.Sprintf("x509: cannot verify signature: insecure algorithm %v", SignatureAlgorithm(e))
 }
 
 // ConstraintViolationError results when a requested usage is not permitted by
@@ -1180,7 +1181,8 @@ func (c *Certificate) CheckSignatureFrom(parent *Certificate) error {
 //
 // This is a low-level API that performs no validity checks on the certificate.
 //
-// All supported algorithms are accepted, including insecure options like MD5/SHA1
+// [MD5WithRSA] signatures are rejected, while [SHA1WithRSA] and [ECDSAWithSHA1]
+// signatures are currently accepted.
 func (c *Certificate) CheckSignature(algo SignatureAlgorithm, signed, signature []byte) error {
 	return checkSignature(algo, signed, signature, c.PublicKey, true)
 }
@@ -1206,11 +1208,8 @@ func signatureMLDSAParametersMismatchError(expectedSigAlgo SignatureAlgorithm, p
 	return fmt.Errorf("x509: signature algorithm specifies an ML-DSA public key with %s parameters, but have a public key with %s parameters", expectedSigAlgo, pubKey.Parameters())
 }
 
-var x509sha1 = godebug.New("x509sha1")
-
 // checkSignature verifies that signature is a valid signature over signed from
 // a crypto.PublicKey.
-// This has been modified to accept insecure signature algorithms (MD5, SHA1)
 func checkSignature(algo SignatureAlgorithm, signed, signature []byte, publicKey crypto.PublicKey, allowSHA1 bool) (err error) {
 	var hashType crypto.Hash
 	var pubKeyAlgo PublicKeyAlgorithm
@@ -1228,9 +1227,15 @@ func checkSignature(algo SignatureAlgorithm, signed, signature []byte, publicKey
 		if pubKeyAlgo != Ed25519 && pubKeyAlgo != MLDSA {
 			return ErrUnsupportedAlgorithm
 		}
+	case crypto.MD5:
+		return InsecureAlgorithmError(algo)
+	case crypto.SHA1:
+		// SHA-1 signatures are only allowed for CRLs and CSRs.
+		if !allowSHA1 {
+			return InsecureAlgorithmError(algo)
+		}
+		fallthrough
 	default:
-		// excrypto intentionally accepts legacy MD5 and SHA-1 certificate
-		// signatures for compatibility with historical scan targets.
 		if !hashType.Available() {
 			return ErrUnsupportedAlgorithm
 		}
@@ -1289,9 +1294,8 @@ func checkSignature(algo SignatureAlgorithm, signed, signature []byte, publicKey
 			return fmt.Errorf("x509: ML-DSA verification failure: %w", err)
 		}
 		return
-	default:
-		return fmt.Errorf("pubkey type %T not supported: %w", pub, ErrUnsupportedAlgorithm)
 	}
+	return ErrUnsupportedAlgorithm
 }
 
 // CheckCRLSignature checks that the signature in crl is from c.
@@ -1302,21 +1306,11 @@ func (c *Certificate) CheckCRLSignature(crl *pkix.CertificateList) error {
 	return c.CheckSignature(algo, crl.TBSCertList.Raw, crl.SignatureValue.RightAlign())
 }
 
-// START CT CHANGES
-type UnhandledCriticalExtension struct {
-	ID      asn1.ObjectIdentifier
-	Message string
-}
+type UnhandledCriticalExtension struct{}
 
 func (h UnhandledCriticalExtension) Error() string {
-	if h.Message != "" {
-		return fmt.Sprintf("x509: unhandled critical extension (%v): %s", h.ID, h.Message)
-
-	}
-	return fmt.Sprintf("x509: unhandled critical extension (%v)", h.ID)
+	return "x509: unhandled critical extension"
 }
-
-// END CT CHANGES
 
 type basicConstraints struct {
 	IsCA       bool `asn1:"optional"`
@@ -1325,48 +1319,8 @@ type basicConstraints struct {
 
 // RFC 5280 4.2.1.4
 type policyInformation struct {
-	Policy     asn1.ObjectIdentifier
-	Qualifiers []policyQualifierInfo `asn1:"optional"`
-}
-
-type policyQualifierInfo struct {
-	PolicyQualifierId asn1.ObjectIdentifier
-	Qualifier         asn1.RawValue
-}
-
-type userNotice struct {
-	NoticeRef    noticeReference `asn1:"optional"`
-	ExplicitText asn1.RawValue   `asn1:"optional"`
-}
-
-type UserNotice struct {
-	ExplicitText    *string
-	NoticeReference *NoticeReference
-}
-
-type noticeReference struct {
-	Organization  asn1.RawValue
-	NoticeNumbers []int
-}
-
-type NoticeNumber []int
-
-type generalSubtree struct {
-	Value asn1.RawValue `asn1:"optional"`
-	Min   int           `asn1:"tag:0,default:0,optional"`
-	Max   int           `asn1:"tag:1,optional"`
-}
-
-type GeneralSubtreeRaw struct {
-	Data asn1.RawValue
-	Max  int
-	Min  int
-}
-
-// RFC 5280, 4.2.1.10
-type nameConstraints struct {
-	Permitted []generalSubtree `asn1:"optional,tag:0"`
-	Excluded  []generalSubtree `asn1:"optional,tag:1"`
+	Policy asn1.ObjectIdentifier
+	// policyQualifiers omitted
 }
 
 const (
@@ -1392,110 +1346,6 @@ type distributionPoint struct {
 type distributionPointName struct {
 	FullName     []asn1.RawValue  `asn1:"optional,tag:0"`
 	RelativeName pkix.RDNSequence `asn1:"optional,tag:1"`
-}
-
-func maxValidationLevel(a, b CertValidationLevel) CertValidationLevel {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func hash(hashFunc crypto.Hash, raw []byte) []byte {
-	digest := raw
-	if hashFunc != 0 {
-		h := hashFunc.New()
-		h.Write(raw)
-		digest = h.Sum(nil)
-	}
-	return digest
-}
-
-func getMaxCertValidationLevel(oids []asn1.ObjectIdentifier) CertValidationLevel {
-	maxOID := UnknownValidationLevel
-	for _, oid := range oids {
-		if _, ok := ExtendedValidationOIDs[oid.String()]; ok {
-			return EV
-		} else if _, ok := OrganizationValidationOIDs[oid.String()]; ok {
-			maxOID = maxValidationLevel(maxOID, OV)
-		} else if _, ok := DomainValidationOIDs[oid.String()]; ok {
-			maxOID = maxValidationLevel(maxOID, DV)
-		}
-	}
-	return maxOID
-}
-
-func parseSignedCertificateTimestampList(out *Certificate, ext pkix.Extension) error {
-	var scts []byte
-	if _, err := asn1.Unmarshal(ext.Value, &scts); err != nil {
-		return err
-	}
-	// ignore length of
-	if len(scts) < 2 {
-		return errors.New("malformed SCT extension: incomplete length field")
-	}
-	scts = scts[2:]
-	headerLength := 2
-	for {
-		switch len(scts) {
-		case 0:
-			return nil
-		case 1:
-			return errors.New("malformed SCT extension: trailing data")
-		default:
-			sctLength := int(scts[1]) + (int(scts[0]) << 8) + headerLength
-			if !(sctLength <= len(scts)) {
-				return errors.New("malformed SCT extension: incomplete SCT")
-			}
-			sct, err := ct.DeserializeSCT(bytes.NewReader(scts[headerLength:sctLength]))
-			if err != nil {
-				return fmt.Errorf("malformed SCT extension: SCT parse err: %w", err)
-			}
-			out.SignedCertificateTimestampList = append(out.SignedCertificateTimestampList, sct)
-			scts = scts[sctLength:]
-		}
-	}
-}
-
-// START CT CHANGES
-
-// ParseTBSCertificate parses a single TBSCertificate from the given ASN.1 DER data.
-// The parsed data is returned in a Certificate struct for ease of access.
-func ParseTBSCertificate(asn1Data []byte) (*Certificate, error) {
-	var tbsCert tbsCertificate
-	rest, err := asn1.Unmarshal(asn1Data, &tbsCert)
-	if err != nil {
-		return nil, err
-	}
-	if len(rest) > 0 {
-		return nil, asn1.SyntaxError{Msg: "trailing data"}
-	}
-	return parseCertificate(&certificate{
-		Raw:            tbsCert.Raw,
-		TBSCertificate: tbsCert,
-	})
-}
-
-// END CT CHANGES
-
-// SubjectAndKey represents a (subjecty, subject public key info) tuple.
-type SubjectAndKey struct {
-	RawSubject              []byte
-	RawSubjectPublicKeyInfo []byte
-	Fingerprint             CertificateFingerprint
-	PublicKey               interface{}
-	PublicKeyAlgorithm      PublicKeyAlgorithm
-}
-
-// SubjectAndKey returns a SubjectAndKey for this certificate.
-func (c *Certificate) SubjectAndKey() *SubjectAndKey {
-	return &SubjectAndKey{
-		RawSubject:              c.RawSubject,
-		RawSubjectPublicKeyInfo: c.RawSubjectPublicKeyInfo,
-		Fingerprint:             c.SPKISubjectFingerprint,
-		PublicKey:               c.PublicKey,
-		PublicKeyAlgorithm:      c.PublicKeyAlgorithm,
-	}
 }
 
 func reverseBitsInAByte(in byte) byte {
@@ -1526,20 +1376,18 @@ func asn1BitLength(bitString []byte) int {
 }
 
 var (
-	oidExtensionSubjectKeyId                   = []int{2, 5, 29, 14}
-	oidExtensionKeyUsage                       = []int{2, 5, 29, 15}
-	oidExtensionSubjectAltName                 = []int{2, 5, 29, 17}
-	oidExtensionIssuerAltName                  = []int{2, 5, 29, 18}
-	oidExtensionBasicConstraints               = []int{2, 5, 29, 19}
-	oidExtensionCRLNumber                      = []int{2, 5, 29, 20}
-	oidExtensionReasonCode                     = []int{2, 5, 29, 21}
-	oidExtensionNameConstraints                = []int{2, 5, 29, 30}
-	oidExtensionCRLDistributionPoints          = []int{2, 5, 29, 31}
-	oidExtensionCertificatePolicies            = []int{2, 5, 29, 32}
-	oidExtensionAuthorityKeyId                 = []int{2, 5, 29, 35}
-	oidExtensionExtendedKeyUsage               = []int{2, 5, 29, 37}
-	oidExtensionAuthorityInfoAccess            = []int{1, 3, 6, 1, 5, 5, 7, 1, 1}
-	oidExtensionSignedCertificateTimestampList = []int{1, 3, 6, 1, 4, 1, 11129, 2, 4, 2}
+	oidExtensionSubjectKeyId          = []int{2, 5, 29, 14}
+	oidExtensionKeyUsage              = []int{2, 5, 29, 15}
+	oidExtensionExtendedKeyUsage      = []int{2, 5, 29, 37}
+	oidExtensionAuthorityKeyId        = []int{2, 5, 29, 35}
+	oidExtensionBasicConstraints      = []int{2, 5, 29, 19}
+	oidExtensionSubjectAltName        = []int{2, 5, 29, 17}
+	oidExtensionCertificatePolicies   = []int{2, 5, 29, 32}
+	oidExtensionNameConstraints       = []int{2, 5, 29, 30}
+	oidExtensionCRLDistributionPoints = []int{2, 5, 29, 31}
+	oidExtensionAuthorityInfoAccess   = []int{1, 3, 6, 1, 5, 5, 7, 1, 1}
+	oidExtensionCRLNumber             = []int{2, 5, 29, 20}
+	oidExtensionReasonCode            = []int{2, 5, 29, 21}
 )
 
 var (
@@ -1560,21 +1408,30 @@ func oidInExtensions(oid asn1.ObjectIdentifier, extensions []pkix.Extension) boo
 
 // marshalSANs marshals a list of addresses into a the contents of an X.509
 // SubjectAlternativeName extension.
-func marshalSANs(dnsNames, emailAddresses []string, ipAddresses []net.IP, uris []string) (derBytes []byte, err error) {
+func marshalSANs(dnsNames, emailAddresses []string, ipAddresses []net.IP, uris []*url.URL) (derBytes []byte, err error) {
 	var rawValues []asn1.RawValue
 	for _, name := range dnsNames {
+		if len(name) == 0 {
+			return nil, errors.New("x509: DNSNames cannot contain an empty string")
+		}
 		if err := isIA5String(name); err != nil {
 			return nil, err
 		}
 		rawValues = append(rawValues, asn1.RawValue{Tag: nameTypeDNS, Class: 2, Bytes: []byte(name)})
 	}
 	for _, email := range emailAddresses {
+		if len(email) == 0 {
+			return nil, errors.New("x509: EmailAddresses cannot contain an empty string")
+		}
 		if err := isIA5String(email); err != nil {
 			return nil, err
 		}
 		rawValues = append(rawValues, asn1.RawValue{Tag: nameTypeEmail, Class: 2, Bytes: []byte(email)})
 	}
 	for _, rawIP := range ipAddresses {
+		if len(rawIP) != net.IPv6len && len(rawIP) != net.IPv4len {
+			return nil, errors.New("x509: IPAddresses cannot contain an address which is neither IPv4 or IPv6")
+		}
 		// If possible, we always want to encode IPv4 addresses in 4 bytes.
 		ip := rawIP.To4()
 		if ip == nil {
@@ -1583,12 +1440,18 @@ func marshalSANs(dnsNames, emailAddresses []string, ipAddresses []net.IP, uris [
 		rawValues = append(rawValues, asn1.RawValue{Tag: nameTypeIP, Class: 2, Bytes: ip})
 	}
 	for _, uri := range uris {
-		rawValues = append(rawValues, asn1.RawValue{Tag: nameTypeURI, Class: 2, Bytes: []byte(uri)})
+		if uri == nil || len(uri.String()) == 0 {
+			return nil, errors.New("x509: URIs cannot contain a nil or empty URI")
+		}
+		uriStr := uri.String()
+		if err := isIA5String(uriStr); err != nil {
+			return nil, err
+		}
+		rawValues = append(rawValues, asn1.RawValue{Tag: nameTypeURI, Class: 2, Bytes: []byte(uriStr)})
 	}
 	return asn1.Marshal(rawValues)
 }
 
-/*
 func isIA5String(s string) error {
 	for _, r := range s {
 		// Per RFC5280 "IA5String is limited to the set of ASCII characters"
@@ -1597,13 +1460,6 @@ func isIA5String(s string) error {
 		}
 	}
 
-	return nil
-}
-*/
-
-// zcrypto
-// isIA5String is disabled to allow lax parsing
-func isIA5String(_ string) error {
 	return nil
 }
 
@@ -1694,10 +1550,7 @@ func buildCertExtensions(template *Certificate, subjectIsEmpty bool, authorityKe
 		n++
 	}
 
-	// zcrypto
-	// usePolicies := x509usepolicies.Value() == "1"
-	usePolicies := false
-
+	usePolicies := x509usepolicies.Value() != "0"
 	if ((!usePolicies && len(template.PolicyIdentifiers) > 0) || (usePolicies && len(template.Policies) > 0)) &&
 		!oidInExtensions(oidExtensionCertificatePolicies, template.ExtraExtensions) {
 		ret[n], err = marshalCertificatePolicies(template.Policies, template.PolicyIdentifiers)
@@ -1707,15 +1560,13 @@ func buildCertExtensions(template *Certificate, subjectIsEmpty bool, authorityKe
 		n++
 	}
 
-	// TODO: this can be cleaned up in go1.10
-	if (len(template.PermittedEmailAddresses) > 0 || len(template.PermittedDNSDomains) > 0 || len(template.PermittedDirectoryNames) > 0 ||
-		len(template.PermittedIPRanges) > 0 || len(template.ExcludedEmailAddresses) > 0 || len(template.ExcludedDNSDomains) > 0 ||
-		len(template.ExcludedDirectoryNames) > 0 || len(template.ExcludedIPRanges) > 0) &&
+	if (len(template.PermittedDNSDomains) > 0 || len(template.ExcludedDNSDomains) > 0 ||
+		len(template.PermittedIPRanges) > 0 || len(template.ExcludedIPRanges) > 0 ||
+		len(template.PermittedEmailAddresses) > 0 || len(template.ExcludedEmailAddresses) > 0 ||
+		len(template.PermittedURIDomains) > 0 || len(template.ExcludedURIDomains) > 0) &&
 		!oidInExtensions(oidExtensionNameConstraints, template.ExtraExtensions) {
 		ret[n].Id = oidExtensionNameConstraints
-		if template.PermittedDNSDomainsCritical {
-			ret[n].Critical = true
-		}
+		ret[n].Critical = template.PermittedDNSDomainsCritical
 
 		ipAndMask := func(ipNet *net.IPNet) ([]byte, error) {
 			maskedIP := ipNet.IP.Mask(ipNet.Mask)
@@ -1901,8 +1752,7 @@ func marshalCertificatePolicies(policies []OID, policyIdentifiers []asn1.ObjectI
 
 	b := cryptobyte.NewBuilder(make([]byte, 0, 128))
 	b.AddASN1(cryptobyte_asn1.SEQUENCE, func(child *cryptobyte.Builder) {
-		// zcrypto
-		if x509usepolicies.Value() == "1" && false { // Disable for zcrypto
+		if x509usepolicies.Value() != "0" {
 			x509usepolicies.IncNonDefault()
 			for _, v := range policies {
 				child.AddASN1(cryptobyte_asn1.SEQUENCE, func(child *cryptobyte.Builder) {
@@ -2015,9 +1865,9 @@ func signingParamsForKey(key crypto.Signer, sigAlgo SignatureAlgorithm) (Signatu
 			if pubType == MLDSA && sigAlgo != defaultAlgo {
 				return 0, ai, errors.New("x509: requested SignatureAlgorithm does not match ML-DSA parameters")
 			}
-			// excrypto: fork allows signing with MD5 to support generating
-			// legacy/test certificates and round-tripping certs found in the
-			// wild. Upstream rejects this here.
+			if details.hash == crypto.MD5 {
+				return 0, ai, errors.New("x509: signing with MD5 is not supported")
+			}
 
 			return sigAlgo, pkix.AlgorithmIdentifier{
 				Algorithm:  details.oid,
@@ -2030,13 +1880,7 @@ func signingParamsForKey(key crypto.Signer, sigAlgo SignatureAlgorithm) (Signatu
 }
 
 func signTBS(tbs []byte, key crypto.Signer, sigAlg SignatureAlgorithm, rand io.Reader) ([]byte, error) {
-	signed := tbs
 	hashFunc := sigAlg.hashFunc()
-	if hashFunc != 0 {
-		h := hashFunc.New()
-		h.Write(signed)
-		signed = h.Sum(nil)
-	}
 
 	var signerOpts crypto.SignerOpts = hashFunc
 	if sigAlg.isRSAPSS() {
@@ -2046,7 +1890,7 @@ func signTBS(tbs []byte, key crypto.Signer, sigAlg SignatureAlgorithm, rand io.R
 		}
 	}
 
-	signature, err := key.Sign(rand, signed, signerOpts)
+	signature, err := crypto.SignMessage(key, rand, tbs, signerOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -2118,10 +1962,13 @@ var emptyASN1Subject = []byte{0x30, 0}
 // If SubjectKeyId from template is empty and the template is a CA, SubjectKeyId
 // will be generated from the hash of the public key.
 //
-// The PolicyIdentifier and Policies fields are both used to marshal certificate
-// policy OIDs. By default, only the PolicyIdentifier is marshaled, but if the
-// GODEBUG setting "x509usepolicies" has the value "1", the Policies field will
-// be marshaled instead of the PolicyIdentifier field. The Policies field can
+// If template.SerialNumber is nil, a serial number will be generated which
+// conforms to RFC 5280, Section 4.1.2.2 using entropy from rand.
+//
+// The PolicyIdentifier and Policies fields can both be used to marshal certificate
+// policy OIDs. By default, only the Policies is marshaled, but if the
+// GODEBUG setting "x509usepolicies" has the value "0", the PolicyIdentifiers field will
+// be marshaled instead of the Policies field. This changed in Go 1.24. The Policies field can
 // be used to marshal policy OIDs which have components that are larger than 31
 // bits.
 //
@@ -2135,27 +1982,33 @@ func CreateCertificate(rand io.Reader, template, parent *Certificate, pub, priv 
 
 	serialNumber := template.SerialNumber
 	if serialNumber == nil {
-		// excrypto: match Go 1.26 upstream — auto-generate a 20-octet serial
-		// when the template doesn't specify one (RFC 5280 §4.1.2.2).
+		// Generate a serial number following RFC 5280, Section 4.1.2.2 if one
+		// is not provided. The serial number must be positive and at most 20
+		// octets *when encoded*.
 		serialBytes := make([]byte, 20)
 		if _, err := io.ReadFull(rand, serialBytes); err != nil {
 			return nil, err
 		}
+		// If the top bit is set, the serial will be padded with a leading zero
+		// byte during encoding, so that it's not interpreted as a negative
+		// integer. This padding would make the serial 21 octets so we clear the
+		// top bit to ensure the correct length in all cases.
 		serialBytes[0] &= 0b0111_1111
 		serialNumber = new(big.Int).SetBytes(serialBytes)
 	}
 
-	// zcrypto
-	/*
-		// RFC 5280 Section 4.1.2.2: serial number must positive
-		//
-		// We _should_ also restrict serials to <= 20 octets, but it turns out a lot of people
-		// get this wrong, in part because the encoding can itself alter the length of the
-		// serial. For now we accept these non-conformant serials.
-		if template.SerialNumber.Sign() == -1 {
-			return nil, errors.New("x509: serial number must be positive")
-		}
-	*/
+	// RFC 5280 Section 4.1.2.2: serial number must be positive
+	//
+	// We _should_ also restrict serials to <= 20 octets, but it turns out a lot of people
+	// get this wrong, in part because the encoding can itself alter the length of the
+	// serial. For now we accept these non-conformant serials.
+	if serialNumber.Sign() == -1 {
+		return nil, errors.New("x509: serial number must be positive")
+	}
+
+	if template.BasicConstraintsValid && template.MaxPathLen < -1 {
+		return nil, errors.New("x509: invalid MaxPathLen, must be greater or equal to -1")
+	}
 
 	if template.BasicConstraintsValid && !template.IsCA && template.MaxPathLen != -1 && (template.MaxPathLen != 0 || template.MaxPathLenZero) {
 		return nil, errors.New("x509: only CAs are allowed to specify MaxPathLen")
@@ -2191,12 +2044,22 @@ func CreateCertificate(rand io.Reader, template, parent *Certificate, pub, priv 
 
 	subjectKeyId := template.SubjectKeyId
 	if len(subjectKeyId) == 0 && template.IsCA {
-		// SubjectKeyId generated using method 1 in RFC 5280, Section 4.2.1.2:
-		//   (1) The keyIdentifier is composed of the 160-bit SHA-1 hash of the
-		//   value of the BIT STRING subjectPublicKey (excluding the tag,
-		//   length, and number of unused bits).
-		h := sha1.Sum(publicKeyBytes)
-		subjectKeyId = h[:]
+		if x509sha256skid.Value() == "0" {
+			x509sha256skid.IncNonDefault()
+			// SubjectKeyId generated using method 1 in RFC 5280, Section 4.2.1.2:
+			//   (1) The keyIdentifier is composed of the 160-bit SHA-1 hash of the
+			//   value of the BIT STRING subjectPublicKey (excluding the tag,
+			//   length, and number of unused bits).
+			h := sha1.Sum(publicKeyBytes)
+			subjectKeyId = h[:]
+		} else {
+			// SubjectKeyId generated using method 1 in RFC 7093, Section 2:
+			//    1) The keyIdentifier is composed of the leftmost 160-bits of the
+			//    SHA-256 hash of the value of the BIT STRING subjectPublicKey
+			//    (excluding the tag, length, and number of unused bits).
+			h := sha256.Sum256(publicKeyBytes)
+			subjectKeyId = h[:20]
+		}
 	}
 
 	// Check that the signer's public key matches the private key, if available.
@@ -2243,6 +2106,8 @@ func CreateCertificate(rand io.Reader, template, parent *Certificate, pub, priv 
 		SignatureValue:     asn1.BitString{Bytes: signature, BitLength: len(signature) * 8},
 	})
 }
+
+var x509sha256skid = godebug.New("x509sha256skid")
 
 // pemCRLPrefix is the magic string that indicates that we have a PEM encoded
 // CRL.
@@ -2383,7 +2248,7 @@ type CertificateRequest struct {
 	DNSNames       []string
 	EmailAddresses []string
 	IPAddresses    []net.IP
-	URIs           []string
+	URIs           []*url.URL
 }
 
 // These structures reflect the ASN.1 structure of X.509 certificate
@@ -2692,11 +2557,9 @@ func parseCertificateRequest(in *certificateRequest) (*CertificateRequest, error
 		}
 	}
 
-	subject, err := parseName(in.TBSCSR.Subject.FullBytes)
-	if err != nil {
+	if err := parseName(in.TBSCSR.Subject.FullBytes, &out.Subject); err != nil {
 		return nil, err
 	}
-	out.Subject.FillFromRDNSequence(subject)
 
 	if out.Extensions, err = parseCSRExtensions(in.TBSCSR.RawAttributes); err != nil {
 		return nil, err
@@ -2848,8 +2711,9 @@ type tbsCertificateList struct {
 // CreateRevocationList creates a new X.509 v2 [Certificate] Revocation List,
 // according to RFC 5280, based on template.
 //
-// The CRL is signed by priv which should be the private key associated with
-// the public key in the issuer certificate.
+// The CRL is signed by priv which should be a crypto.Signer or
+// crypto.MessageSigner associated with the public key in the issuer
+// certificate.
 //
 // The issuer may not be nil, and the crlSign bit must be set in [KeyUsage] in
 // order to use it as a CRL issuer.
@@ -3022,117 +2886,4 @@ func (rl *RevocationList) CheckSignatureFrom(parent *Certificate) error {
 	}
 
 	return parent.CheckSignature(rl.SignatureAlgorithm, rl.RawTBSRevocationList, rl.Signature)
-}
-
-// GetSignatureAlgorithmFromAI is an exported wrapper of getSignatureAlgorithmFromAI
-func GetSignatureAlgorithmFromAI(ai pkix.AlgorithmIdentifier) SignatureAlgorithm {
-	return getSignatureAlgorithmFromAI(ai)
-}
-
-func parseGeneralNames(value []byte) (otherNames []pkix.OtherName, dnsNames, emailAddresses, URIs []string, directoryNames []pkix.Name, ediPartyNames []pkix.EDIPartyName, ipAddresses []net.IP, registeredIDs []asn1.ObjectIdentifier, failedToParse []asn1.RawValue, err error) {
-	// RFC 5280, 4.2.1.6
-
-	// SubjectAltName ::= GeneralNames
-	//
-	// GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
-	//
-	// GeneralName ::= CHOICE {
-	//      otherName                       [0]     OtherName,
-	//      rfc822Name                      [1]     IA5String,
-	//      dNSName                         [2]     IA5String,
-	//      x400Address                     [3]     ORAddress,
-	//      directoryName                   [4]     Name,
-	//      ediPartyName                    [5]     EDIPartyName,
-	//      uniformResourceIdentifier       [6]     IA5String,
-	//      iPAddress                       [7]     OCTET STRING,
-	//      registeredID                    [8]     OBJECT IDENTIFIER }
-	var seq asn1.RawValue
-	if _, err = asn1.Unmarshal(value, &seq); err != nil {
-		return
-	}
-	if !seq.IsCompound || seq.Tag != 16 || seq.Class != 0 {
-		err = asn1.StructuralError{Msg: "bad SAN sequence"}
-		return
-	}
-
-	rest := seq.Bytes
-	for len(rest) > 0 {
-		var v asn1.RawValue
-		rest, err = asn1.Unmarshal(rest, &v)
-		if err != nil {
-			return
-		}
-		switch v.Tag {
-		case 0:
-			var oName pkix.OtherName
-			_, perr := asn1.UnmarshalWithParams(v.FullBytes, &oName, "tag:0")
-			if perr != nil {
-				if asn1.AllowPermissiveParsing {
-					failedToParse = append(failedToParse, v)
-					continue
-				}
-				err = perr
-				return
-			}
-			otherNames = append(otherNames, oName)
-		case 1:
-			emailAddresses = append(emailAddresses, string(v.Bytes))
-		case 2:
-			dnsNames = append(dnsNames, string(v.Bytes))
-		case 4:
-			var rdn pkix.RDNSequence
-			_, perr := asn1.Unmarshal(v.Bytes, &rdn)
-			if perr != nil {
-				if asn1.AllowPermissiveParsing {
-					failedToParse = append(failedToParse, v)
-					continue
-				}
-				err = perr
-				return
-			}
-			var dir pkix.Name
-			dir.FillFromRDNSequence(&rdn)
-			directoryNames = append(directoryNames, dir)
-		case 5:
-			var ediName pkix.EDIPartyName
-			_, perr := asn1.UnmarshalWithParams(v.FullBytes, &ediName, "tag:5")
-			if perr != nil {
-				if asn1.AllowPermissiveParsing {
-					failedToParse = append(failedToParse, v)
-					continue
-				}
-				err = perr
-				return
-			}
-			ediPartyNames = append(ediPartyNames, ediName)
-		case 6:
-			URIs = append(URIs, string(v.Bytes))
-		case 7:
-			switch len(v.Bytes) {
-			case net.IPv4len, net.IPv6len:
-				ipAddresses = append(ipAddresses, v.Bytes)
-			default:
-				if asn1.AllowPermissiveParsing {
-					failedToParse = append(failedToParse, v)
-				} else {
-					err = errors.New("x509: certificate contained IP address of length " + strconv.Itoa(len(v.Bytes)))
-					return
-				}
-			}
-		case 8:
-			var id asn1.ObjectIdentifier
-			_, perr := asn1.UnmarshalWithParams(v.FullBytes, &id, "tag:8")
-			if perr != nil {
-				if asn1.AllowPermissiveParsing {
-					failedToParse = append(failedToParse, v)
-					continue
-				}
-				err = perr
-				return
-			}
-			registeredIDs = append(registeredIDs, id)
-		}
-	}
-
-	return
 }

@@ -5,7 +5,6 @@
 package tls
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -338,8 +337,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 			})
 		})
 	}
-	// pre_shared_key must be the last extension
-	if len(m.pskIdentities) > 0 && (echInner || len(m.encryptedClientHello) == 0 || bytes.Equal(m.encryptedClientHello, []byte{byte(innerECHExt)})) {
+	if len(m.pskIdentities) > 0 { // pre_shared_key must be the last extension
 		// RFC 8446, Section 4.2.11
 		exts.AddUint16(extensionPreSharedKey)
 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
@@ -1172,6 +1170,16 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 				return false
 			}
 			m.serverNameAck = true
+		case extensionStatusRequest, extensionSupportedPoints,
+			extensionSignatureAlgorithms, extensionSCT,
+			extensionExtendedMasterSecret, extensionSessionTicket,
+			extensionPreSharedKey, extensionSupportedVersions,
+			extensionCookie, extensionPSKModes,
+			extensionCertificateAuthorities, extensionSignatureAlgorithmsCert,
+			extensionKeyShare, extensionRenegotiationInfo,
+			extensionECHOuterExtensions:
+			// Not allowed in EncryptedExtensions.
+			return false
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1296,6 +1304,18 @@ func (m *newSessionTicketMsgTLS13) unmarshal(data []byte) bool {
 			if !extData.ReadUint32(&m.maxEarlyData) {
 				return false
 			}
+		case extensionServerName, extensionStatusRequest,
+			extensionSupportedCurves, extensionSupportedPoints,
+			extensionSignatureAlgorithms, extensionALPN, extensionSCT,
+			extensionExtendedMasterSecret, extensionSessionTicket,
+			extensionPreSharedKey, extensionSupportedVersions,
+			extensionCookie, extensionPSKModes,
+			extensionCertificateAuthorities, extensionSignatureAlgorithmsCert,
+			extensionKeyShare, extensionQUICTransportParameters,
+			extensionRenegotiationInfo, extensionECHOuterExtensions,
+			extensionEncryptedClientHello:
+			// Not allowed in TLS 1.3 NewSessionTicket.
+			return false
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1440,6 +1460,15 @@ func (m *certificateRequestMsgTLS13) unmarshal(data []byte) bool {
 				}
 				m.certificateAuthorities = append(m.certificateAuthorities, ca)
 			}
+		case extensionSupportedCurves, extensionSupportedPoints,
+			extensionALPN, extensionExtendedMasterSecret,
+			extensionSessionTicket, extensionPreSharedKey,
+			extensionEarlyData, extensionSupportedVersions,
+			extensionCookie, extensionPSKModes, extensionKeyShare,
+			extensionQUICTransportParameters, extensionRenegotiationInfo,
+			extensionECHOuterExtensions, extensionEncryptedClientHello:
+			// Not allowed in TLS 1.3 CertificateRequest.
+			return false
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1650,6 +1679,18 @@ func unmarshalCertificate(s *cryptobyte.String, certificate *Certificate) bool {
 					certificate.SignedCertificateTimestamps = append(
 						certificate.SignedCertificateTimestamps, sct)
 				}
+			case extensionServerName, extensionSupportedCurves,
+				extensionSupportedPoints, extensionSignatureAlgorithms,
+				extensionALPN, extensionExtendedMasterSecret,
+				extensionSessionTicket, extensionPreSharedKey,
+				extensionEarlyData, extensionSupportedVersions,
+				extensionCookie, extensionPSKModes,
+				extensionCertificateAuthorities, extensionSignatureAlgorithmsCert,
+				extensionKeyShare, extensionQUICTransportParameters,
+				extensionRenegotiationInfo, extensionECHOuterExtensions,
+				extensionEncryptedClientHello:
+				// Not allowed in Certificate.
+				return false
 			default:
 				// Ignore unknown extensions.
 				continue

@@ -6,12 +6,14 @@ package rsa_test
 import (
 	"bytes"
 	"fmt"
-	"slices"
-	"testing"
-
 	"github.com/runZeroInc/excrypto/crypto/internal/cryptotest/wycheproof"
 	"github.com/runZeroInc/excrypto/crypto/rsa"
+	_ "github.com/runZeroInc/excrypto/crypto/sha256"
+	_ "github.com/runZeroInc/excrypto/crypto/sha3"
+	_ "github.com/runZeroInc/excrypto/crypto/sha512"
 	"github.com/runZeroInc/excrypto/crypto/x509"
+	"slices"
+	"testing"
 )
 
 func TestRSAOAEPDecryptWycheproof(t *testing.T) {

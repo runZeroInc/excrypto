@@ -41,20 +41,26 @@ import (
 	_ "github.com/runZeroInc/excrypto/crypto/sha512"
 	"github.com/runZeroInc/excrypto/crypto/x509"
 	"github.com/runZeroInc/excrypto/internal/godebug"
+	"hash"
+	"io"
+	"math/big"
+	"os"
+	"strings"
+	"testing"
+
 	"github.com/runZeroInc/excrypto/x/crypto/chacha20poly1305"
 )
 
 func TestFIPS140Only(t *testing.T) {
-	t.Skip("excrypto fork cannot fully exercise upstream FIPS 140-only runtime invariants")
 	if !fips140only.Enforced() {
 		cryptotest.RerunWithFIPS140Enforced(t)
 		return
 	}
-	t.Run("cryptocustomrand=0", func(t *testing.T) {
+	t.Run("github.com/runZeroInc/excrypto/cryptocustomrand=0", func(t *testing.T) {
 		t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",cryptocustomrand=0")
 		testFIPS140Only(t)
 	})
-	t.Run("cryptocustomrand=1", func(t *testing.T) {
+	t.Run("github.com/runZeroInc/excrypto/cryptocustomrand=1", func(t *testing.T) {
 		t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",cryptocustomrand=1")
 		testFIPS140Only(t)
 	})
@@ -148,6 +154,14 @@ func testFIPS140Only(t *testing.T) {
 	})
 	withApprovedHash(func(h crypto.Hash) {
 		expectNoErr(t, errRet2(hkdf.Expand(h.New, make([]byte, 16), "", 16)))
+	})
+
+	withWrappedHash(func(h func() hash.Hash) {
+		expectErr(t, errRet2(pbkdf2.Key(h, "password", make([]byte, 16), 1, 14)))
+		expectPanic(t, func() { hmac.New(h, make([]byte, 16)) })
+		expectErr(t, errRet2(hkdf.Key(h, make([]byte, 16), nil, "", 16)))
+		expectErr(t, errRet2(hkdf.Extract(h, make([]byte, 16), nil)))
+		expectErr(t, errRet2(hkdf.Expand(h, make([]byte, 16), "", 16)))
 	})
 
 	expectErr(t, errRet2(rand.Prime(rand.Reader, 10)))
@@ -265,6 +279,36 @@ bXVL8iKLrG91IYQByUHZIn3WVAd2bfi4MfKagRt0ggd4
 	expectErr(t, rsa.VerifyPSS(&smallKey.PublicKey, crypto.SHA256, make([]byte, 32), sigPSS, nil))
 	expectErr(t, rsa.VerifyPSS(&rsaKey.PublicKey, crypto.SHA1, make([]byte, 20), sigPSS, nil))
 
+	oaepMsg := make([]byte, 32)
+	oaepCiphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, &rsaKey.PublicKey, oaepMsg, nil)
+	expectNoErr(t, err)
+	expectErr(t, errRet2(rsa.EncryptOAEP(sha256.New(), rand.Reader, &smallKey.PublicKey, oaepMsg, nil)))
+	expectErr(t, errRet2(rsa.EncryptOAEP(sha1.New(), rand.Reader, &rsaKey.PublicKey, oaepMsg, nil)))
+	expectErr(t, errRet2(rsa.EncryptOAEP(sha256.New(), readerWrap{rand.Reader}, &rsaKey.PublicKey, oaepMsg, nil)))
+	withWrappedHash(func(h func() hash.Hash) {
+		expectErr(t, errRet2(rsa.EncryptOAEP(h(), rand.Reader, &rsaKey.PublicKey, oaepMsg, nil)))
+	})
+	expectNoErr(t, errRet2(rsa.EncryptOAEPWithOptions(rand.Reader, &rsaKey.PublicKey, oaepMsg, &rsa.OAEPOptions{Hash: crypto.SHA256})))
+	withApprovedHash(func(h crypto.Hash) {
+		expectNoErr(t, errRet2(rsa.EncryptOAEPWithOptions(rand.Reader, &rsaKey.PublicKey, oaepMsg, &rsa.OAEPOptions{Hash: crypto.SHA256, MGFHash: h})))
+	})
+	withNonApprovedHash(func(h crypto.Hash) {
+		expectErr(t, errRet2(rsa.EncryptOAEPWithOptions(rand.Reader, &rsaKey.PublicKey, oaepMsg, &rsa.OAEPOptions{Hash: h})))
+		expectErr(t, errRet2(rsa.EncryptOAEPWithOptions(rand.Reader, &rsaKey.PublicKey, oaepMsg, &rsa.OAEPOptions{Hash: crypto.SHA256, MGFHash: h})))
+	})
+
+	expectNoErr(t, errRet2(rsa.DecryptOAEP(sha256.New(), nil, rsaKey, oaepCiphertext, nil)))
+	expectErr(t, errRet2(rsa.DecryptOAEP(sha256.New(), nil, smallKey, oaepCiphertext, nil)))
+	expectErr(t, errRet2(rsa.DecryptOAEP(sha1.New(), nil, rsaKey, oaepCiphertext, nil)))
+	withWrappedHash(func(h func() hash.Hash) {
+		expectErr(t, errRet2(rsa.DecryptOAEP(h(), nil, rsaKey, oaepCiphertext, nil)))
+	})
+	expectNoErr(t, errRet2(rsaKey.Decrypt(nil, oaepCiphertext, &rsa.OAEPOptions{Hash: crypto.SHA256})))
+	withNonApprovedHash(func(h crypto.Hash) {
+		expectErr(t, errRet2(rsaKey.Decrypt(nil, oaepCiphertext, &rsa.OAEPOptions{Hash: h})))
+		expectErr(t, errRet2(rsaKey.Decrypt(nil, oaepCiphertext, &rsa.OAEPOptions{Hash: crypto.SHA256, MGFHash: h})))
+	})
+
 	k, err := mlkem.GenerateKey768()
 	expectNoErr(t, err)
 	expectErr(t, errRet3(mlkemtest.Encapsulate768(k.EncapsulationKey(), make([]byte, 32))))
@@ -320,6 +364,18 @@ type blockWrap struct {
 
 type readerWrap struct {
 	io.Reader
+}
+
+type hashWrap struct {
+	hash.Hash
+}
+
+// withWrappedHash calls f with constructors of approved hashes wrapped in a
+// type that is not recognized as approved.
+func withWrappedHash(f func(func() hash.Hash)) {
+	withApprovedHash(func(h crypto.Hash) {
+		f(func() hash.Hash { return hashWrap{h.New()} })
+	})
 }
 
 func withApprovedHash(f func(crypto.Hash)) {
