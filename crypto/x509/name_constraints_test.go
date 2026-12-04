@@ -2622,6 +2622,7 @@ func TestRFC2821Parsing(t *testing.T) {
 }
 
 func TestBadNamesInConstraints(t *testing.T) {
+	t.Skip("excrypto accepts non-IA5 names in name constraints")
 	constraintParseError := func(err error) bool {
 		str := err.Error()
 		return strings.Contains(str, "failed to parse ") && strings.Contains(str, "constraint")

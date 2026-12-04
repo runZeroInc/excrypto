@@ -38,7 +38,7 @@ func (c *Certificate) SubjectAndKey() *SubjectAndKey {
 	return &SubjectAndKey{
 		RawSubject:              c.RawSubject,
 		RawSubjectPublicKeyInfo: c.RawSubjectPublicKeyInfo,
-		Fingerprint:             SHA256Fingerprint(c.Raw),
+		Fingerprint:             c.SPKISubjectFingerprint,
 		PublicKey:               c.PublicKey,
 		PublicKeyAlgorithm:      c.PublicKeyAlgorithm,
 	}

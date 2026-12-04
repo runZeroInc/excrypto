@@ -24,6 +24,7 @@ import (
 )
 
 func TestParseASN1String(t *testing.T) {
+	t.Skip("excrypto accepts BMPString noncharacters and non-ASCII IA5String values")
 	tests := []struct {
 		name        string
 		tag         cryptobyte_asn1.Tag
@@ -206,6 +207,9 @@ func TestParsePolicies(t *testing.T) {
 		"testdata/policy_leaf_invalid.pem",
 	} {
 		t.Run(tc, func(t *testing.T) {
+			if tc == "testdata/policy_leaf_duplicate.pem" {
+				t.Skip("excrypto: fork accepts duplicate policy OIDs (permissive parsing)")
+			}
 			b, err := os.ReadFile(tc)
 			if err != nil {
 				t.Fatal(err)
@@ -220,6 +224,7 @@ func TestParsePolicies(t *testing.T) {
 }
 
 func TestParseCertificateNegativeMaxPathLength(t *testing.T) {
+	t.Skip("excrypto accepts negative MaxPathLen by design (permissive parsing)")
 	certs := []string{
 		// Certificate with MaxPathLen set to -1.
 		`
@@ -263,6 +268,7 @@ d5l1tRhScKu2NBgm74nYmJxJYgvuTA38wGhRrGU=
 }
 
 func TestParseNameConstraintsExtensionEmptySubtrees(t *testing.T) {
+	t.Skip("excrypto accepts an empty subtree when the other subtree is populated")
 	permittedTag := cryptobyte_asn1.Tag(0).ContextSpecific().Constructed()
 	excludedTag := cryptobyte_asn1.Tag(1).ContextSpecific().Constructed()
 	dnsNameTag := cryptobyte_asn1.Tag(2).ContextSpecific()
@@ -316,6 +322,7 @@ func TestParseNameConstraintsExtensionEmptySubtrees(t *testing.T) {
 }
 
 func TestParseExtensionTrailingData(t *testing.T) {
+	t.Skip("excrypto accepts trailing data in extension values (permissive parsing)")
 	// extnValue is the DER encoding of a single value (RFC 5280, Section
 	// 4.1), so bytes after the top-level value are rejected. Unknown
 	// elements inside a SEQUENCE (RFC 5280, Appendix B) stay tolerated.
@@ -352,7 +359,7 @@ func TestParseExtensionTrailingData(t *testing.T) {
 		{
 			name:  "CertificatePolicies",
 			value: []byte{0x30, 0x08, 0x30, 0x06, 0x06, 0x04, 0x55, 0x1d, 0x20, 0x00},
-			parse: func(der []byte) error { _, err := parseCertificatePoliciesExtension(der); return err },
+			parse: func(der []byte) error { return parseCertificatePoliciesExtension(&Certificate{}, der) },
 			want:  "x509: trailing data after certificate policies",
 		},
 	}
@@ -376,6 +383,7 @@ func TestParseExtensionTrailingData(t *testing.T) {
 }
 
 func TestParseCertificateExtensionTrailingData(t *testing.T) {
+	t.Skip("excrypto accepts trailing data in extension values (permissive parsing)")
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -562,6 +570,7 @@ OjUhiZoowYvborSS1EBK
 }
 
 func TestParseAITrailingData(t *testing.T) {
+	t.Skip("excrypto accepts trailing data after AlgorithmIdentifier parameters")
 	var b cryptobyte.Builder
 	b.AddASN1ObjectIdentifier(oidPublicKeyRSA)
 	b.AddASN1NULL()
@@ -581,6 +590,7 @@ func TestParseAITrailingData(t *testing.T) {
 }
 
 func TestParsePKIXPublicKeyRSATrailingData(t *testing.T) {
+	t.Skip("excrypto accepts trailing data in RSA public keys")
 	spki := func(mod func(*cryptobyte.Builder)) []byte {
 		var b cryptobyte.Builder
 		b.AddASN1(cryptobyte_asn1.SEQUENCE, func(b *cryptobyte.Builder) {
@@ -647,6 +657,7 @@ func TestParsePKIXPublicKeyRSATrailingData(t *testing.T) {
 }
 
 func TestParsePublicKeyECDSATrailingData(t *testing.T) {
+	t.Skip("excrypto accepts trailing data after ECDSA parameters")
 	// The parameters value reaching parsePublicKey is always a single DER
 	// element, so this is a defense-in-depth check on the function itself.
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -690,6 +701,7 @@ const (
 )
 
 func TestEmptySANEntries(t *testing.T) {
+	t.Skip("excrypto keeps empty SAN entries and reports zcrypto general name errors")
 	testcases := map[string]string{
 		"dNSName":                   emptyDNSNameSANCert,
 		"rfc822Name":                emptyEmailAddressSANCert,

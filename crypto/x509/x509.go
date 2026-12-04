@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/runZeroInc/excrypto/crypto"
+	"github.com/runZeroInc/excrypto/crypto/dsa"
 	"github.com/runZeroInc/excrypto/crypto/ecdh"
 	"github.com/runZeroInc/excrypto/crypto/ecdsa"
 	"github.com/runZeroInc/excrypto/crypto/ed25519"
@@ -47,7 +48,6 @@ import (
 	"net/url"
 	"strconv"
 	"time"
-	"unicode"
 
 	// Explicitly import these for their crypto.RegisterHash init side-effects.
 	// Keep these as blank imports, even if they're imported above.
@@ -145,6 +145,18 @@ func marshalPublicKey(pub any) (publicKeyBytes []byte, publicKeyAlgorithm pkix.A
 			}
 			publicKeyAlgorithm.Parameters.FullBytes = paramBytes
 		}
+	case *dsa.PublicKey:
+		publicKeyAlgorithm.Algorithm = oidPublicKeyDSA
+		publicKeyBytes, err = asn1.Marshal(pub.Y)
+		if err != nil {
+			return
+		}
+		var paramBytes []byte
+		paramBytes, err = asn1.Marshal(pub.Parameters)
+		if err != nil {
+			return
+		}
+		publicKeyAlgorithm.Parameters.FullBytes = paramBytes
 	case *mlkem.EncapsulationKey768:
 		publicKeyBytes = pub.Bytes()
 		publicKeyAlgorithm.Algorithm = oidPublicKeyMLKEM768
@@ -163,7 +175,7 @@ func marshalPublicKey(pub any) (publicKeyBytes []byte, publicKeyAlgorithm pkix.A
 // (see RFC 5280, Section 4.1).
 //
 // The following key types are currently supported: *[rsa.PublicKey],
-// *[ecdsa.PublicKey], [ed25519.PublicKey] (not a pointer), *[mldsa.PublicKey],
+// *[dsa.PublicKey], *[ecdsa.PublicKey], [ed25519.PublicKey] (not a pointer), *[mldsa.PublicKey],
 // *[ecdh.PublicKey], *[mlkem.EncapsulationKey768], and
 // *[mlkem.EncapsulationKey1024]. Unsupported key types result in an error.
 //
@@ -400,7 +412,7 @@ var signatureAlgorithmDetails = []struct {
 	hash       crypto.Hash
 	isRSAPSS   bool
 }{
-	{MD2WithRSA, "MD2-RSA", asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 2}, asn1.NullRawValue, RSA, crypto.MD5, false},
+	{MD2WithRSA, "MD2-RSA", asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 2}, asn1.NullRawValue, RSA, crypto.Hash(0), false /* no value for MD2 */},
 	{MD5WithRSA, "MD5-RSA", oidSignatureMD5WithRSA, asn1.NullRawValue, RSA, crypto.MD5, false},
 	{SHA1WithRSA, "SHA1-RSA", oidSignatureSHA1WithRSA, asn1.NullRawValue, RSA, crypto.SHA1, false},
 	{SHA1WithRSA, "SHA1-RSA", oidISOSignatureSHA1WithRSA, asn1.NullRawValue, RSA, crypto.SHA1, false},
@@ -537,6 +549,9 @@ var acceptablePSSParametersEncodings = []struct {
 	{SHA512WithRSAPSS, "\x30\x35" + pssHashSHA512Absent + pssMGF1SHA512Absent + pssSalt64 + pssTrailer},
 }
 
+// getSignatureAlgorithmFromAI returns the signature algorithm identified by
+// ai. Ed25519 and ML-DSA require absent parameters; other algorithms are
+// identified by OID alone, and RSA-PSS by its hash and salt length.
 func getSignatureAlgorithmFromAI(ai pkix.AlgorithmIdentifier) SignatureAlgorithm {
 	switch params := ai.Parameters.FullBytes; {
 	// RFC 8410, Section 3
@@ -555,27 +570,6 @@ func getSignatureAlgorithmFromAI(ai pkix.AlgorithmIdentifier) SignatureAlgorithm
 			return UnknownSignatureAlgorithm
 		}
 
-	// RFC 3279, Section 2.2.2 and RFC 5758, Section 3.1
-	// > the encoding SHALL omit the parameters field
-	case ai.Algorithm.Equal(oidSignatureDSAWithSHA1),
-		ai.Algorithm.Equal(oidSignatureDSAWithSHA256):
-		if len(params) != 0 {
-			return UnknownSignatureAlgorithm
-		}
-
-	// RFC 3279, Section 2.2.3 and RFC 5758, Section 3.2 require omitting the
-	// parameters field for ECDSA, however we allow ASN.1 NULL for compatibility
-	// with deployed hardware/firmware certificates (such as older MbedTLS
-	// firmware and Supermicro BMC platform certificates) and enterprise PKI
-	// implementations (such as Venafi CSRs). See #83468.
-	case ai.Algorithm.Equal(oidSignatureECDSAWithSHA1),
-		ai.Algorithm.Equal(oidSignatureECDSAWithSHA256),
-		ai.Algorithm.Equal(oidSignatureECDSAWithSHA384),
-		ai.Algorithm.Equal(oidSignatureECDSAWithSHA512):
-		if len(params) != 0 && !bytes.Equal(params, asn1.NullBytes) {
-			return UnknownSignatureAlgorithm
-		}
-
 	// RSA PSS is special because it encodes the actual algorithm in the
 	// Parameters, which in turn can be encoded in a myriad of ways.
 	case ai.Algorithm.Equal(oidSignatureRSAPSS):
@@ -584,22 +578,59 @@ func getSignatureAlgorithmFromAI(ai pkix.AlgorithmIdentifier) SignatureAlgorithm
 				return enc.algo
 			}
 		}
-		return UnknownSignatureAlgorithm
-
-	// RFC 4055, Section 5 (and similarly RFC 3279, Section 2.2.1)
-	// > When any of these four object identifiers appears within an
-	// > AlgorithmIdentifier, the parameters MUST be NULL.  Implementations MUST
-	// > accept the parameters being absent as well as present.
-	default:
-		if len(params) != 0 && !bytes.Equal(params, asn1.NullBytes) {
-			return UnknownSignatureAlgorithm
-		}
+		return getPSSAlgorithmFromParams(params)
 	}
 
 	for _, details := range signatureAlgorithmDetails {
 		if ai.Algorithm.Equal(details.oid) {
 			return details.algo
 		}
+	}
+
+	return UnknownSignatureAlgorithm
+}
+
+// legacyPSSParameters reflects the parameters in an AlgorithmIdentifier that
+// specifies RSA PSS. See RFC 3447, Appendix A.2.3.
+type legacyPSSParameters struct {
+	Hash         pkix.AlgorithmIdentifier `asn1:"explicit,tag:0"`
+	MGF          pkix.AlgorithmIdentifier `asn1:"explicit,tag:1"`
+	SaltLength   int                      `asn1:"explicit,tag:2"`
+	TrailerField int                      `asn1:"optional,explicit,tag:3,default:1"`
+}
+
+var oidPSSMGF1 = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 8}
+
+// getPSSAlgorithmFromParams decodes RSASSA-PSS-params encodings outside
+// acceptablePSSParametersEncodings. The MGF1 hash must match the message
+// hash, the salt length must match the hash length, and the trailer field
+// must have its default value.
+func getPSSAlgorithmFromParams(der []byte) SignatureAlgorithm {
+	var params legacyPSSParameters
+	if _, err := asn1.Unmarshal(der, &params); err != nil {
+		return UnknownSignatureAlgorithm
+	}
+
+	var mgf1HashFunc pkix.AlgorithmIdentifier
+	if _, err := asn1.Unmarshal(params.MGF.Parameters.FullBytes, &mgf1HashFunc); err != nil {
+		return UnknownSignatureAlgorithm
+	}
+
+	if (len(params.Hash.Parameters.FullBytes) != 0 && !bytes.Equal(params.Hash.Parameters.FullBytes, asn1.NullBytes)) ||
+		!params.MGF.Algorithm.Equal(oidPSSMGF1) ||
+		!mgf1HashFunc.Algorithm.Equal(params.Hash.Algorithm) ||
+		(len(mgf1HashFunc.Parameters.FullBytes) != 0 && !bytes.Equal(mgf1HashFunc.Parameters.FullBytes, asn1.NullBytes)) ||
+		params.TrailerField != 1 {
+		return UnknownSignatureAlgorithm
+	}
+
+	switch {
+	case params.Hash.Algorithm.Equal(oidSHA256) && params.SaltLength == 32:
+		return SHA256WithRSAPSS
+	case params.Hash.Algorithm.Equal(oidSHA384) && params.SaltLength == 48:
+		return SHA384WithRSAPSS
+	case params.Hash.Algorithm.Equal(oidSHA512) && params.SaltLength == 64:
+		return SHA512WithRSAPSS
 	}
 
 	return UnknownSignatureAlgorithm
@@ -1340,15 +1371,9 @@ func checkSignature(algo SignatureAlgorithm, signed, signature []byte, publicKey
 		if pubKeyAlgo != Ed25519 && pubKeyAlgo != MLDSA {
 			return ErrUnsupportedAlgorithm
 		}
-	case crypto.MD5:
-		return InsecureAlgorithmError(algo)
-	case crypto.SHA1:
-		// SHA-1 signatures are only allowed for CRLs and CSRs.
-		if !allowSHA1 {
-			return InsecureAlgorithmError(algo)
-		}
-		fallthrough
 	default:
+		// MD5 and SHA-1 signatures are accepted for compatibility with
+		// legacy scan targets.
 		if !hashType.Available() {
 			return ErrUnsupportedAlgorithm
 		}
@@ -1457,8 +1482,8 @@ func ParseTBSCertificate(asn1Data []byte) (*Certificate, error) {
 		SubjectUniqueId:       tbs.SubjectUniqueId,
 		Extensions:            tbs.Extensions,
 	}
-	_, _ = asn1.Unmarshal(tbs.Issuer.FullBytes, &cert.Issuer)
-	_, _ = asn1.Unmarshal(tbs.Subject.FullBytes, &cert.Subject)
+	_ = parseName(tbs.Issuer.FullBytes, &cert.Issuer)
+	_ = parseName(tbs.Subject.FullBytes, &cert.Subject)
 	cert.RawIssuer = append([]byte(nil), tbs.Issuer.FullBytes...)
 	cert.RawSubject = append([]byte(nil), tbs.Subject.FullBytes...)
 	cert.RawSignatureAlgorithm, _ = asn1.Marshal(tbs.SignatureAlgorithm)
@@ -1607,14 +1632,9 @@ func marshalSANs(dnsNames, emailAddresses []string, ipAddresses []net.IP, uris [
 	return asn1.Marshal(rawValues)
 }
 
-func isIA5String(s string) error {
-	for _, r := range s {
-		// Per RFC5280 "IA5String is limited to the set of ASCII characters"
-		if r > unicode.MaxASCII {
-			return fmt.Errorf("x509: %q cannot be encoded as an IA5String", s)
-		}
-	}
-
+// isIA5String accepts any string so that non-ASCII names can be parsed and
+// encoded.
+func isIA5String(_ string) error {
 	return nil
 }
 
@@ -1705,10 +1725,13 @@ func buildCertExtensions(template *Certificate, subjectIsEmpty bool, authorityKe
 		n++
 	}
 
-	usePolicies := x509usepolicies.Value() != "0"
-	if ((!usePolicies && len(template.PolicyIdentifiers) > 0) || (usePolicies && len(template.Policies) > 0)) &&
+	// PolicyIdentifiers is marshaled when set, unless x509usepolicies=1.
+	// Policies is marshaled when it is the only field set or x509usepolicies=1.
+	usePolicies := len(template.Policies) > 0 &&
+		(x509usepolicies.Value() == "1" || (len(template.PolicyIdentifiers) == 0 && x509usepolicies.Value() != "0"))
+	if (usePolicies || len(template.PolicyIdentifiers) > 0) &&
 		!oidInExtensions(oidExtensionCertificatePolicies, template.ExtraExtensions) {
-		ret[n], err = marshalCertificatePolicies(template.Policies, template.PolicyIdentifiers)
+		ret[n], err = marshalCertificatePolicies(template.Policies, template.PolicyIdentifiers, usePolicies)
 		if err != nil {
 			return nil, err
 		}
@@ -1902,13 +1925,12 @@ func marshalBasicConstraints(isCA bool, maxPathLen int, maxPathLenZero bool) (pk
 	return ext, err
 }
 
-func marshalCertificatePolicies(policies []OID, policyIdentifiers []asn1.ObjectIdentifier) (pkix.Extension, error) {
+func marshalCertificatePolicies(policies []OID, policyIdentifiers []asn1.ObjectIdentifier, usePolicies bool) (pkix.Extension, error) {
 	ext := pkix.Extension{Id: oidExtensionCertificatePolicies}
 
 	b := cryptobyte.NewBuilder(make([]byte, 0, 128))
 	b.AddASN1(cryptobyte_asn1.SEQUENCE, func(child *cryptobyte.Builder) {
-		if x509usepolicies.Value() != "0" {
-			x509usepolicies.IncNonDefault()
+		if usePolicies {
 			for _, v := range policies {
 				child.AddASN1(cryptobyte_asn1.SEQUENCE, func(child *cryptobyte.Builder) {
 					child.AddASN1(cryptobyte_asn1.OBJECT_IDENTIFIER, func(child *cryptobyte.Builder) {
@@ -2019,9 +2041,6 @@ func signingParamsForKey(key crypto.Signer, sigAlgo SignatureAlgorithm) (Signatu
 			}
 			if pubType == MLDSA && sigAlgo != defaultAlgo {
 				return 0, ai, errors.New("x509: requested SignatureAlgorithm does not match ML-DSA parameters")
-			}
-			if details.hash == crypto.MD5 {
-				return 0, ai, errors.New("x509: signing with MD5 is not supported")
 			}
 
 			return sigAlgo, pkix.AlgorithmIdentifier{
@@ -2152,14 +2171,8 @@ func CreateCertificate(rand io.Reader, template, parent *Certificate, pub, priv 
 		serialNumber = new(big.Int).SetBytes(serialBytes)
 	}
 
-	// RFC 5280 Section 4.1.2.2: serial number must be positive
-	//
-	// We _should_ also restrict serials to <= 20 octets, but it turns out a lot of people
-	// get this wrong, in part because the encoding can itself alter the length of the
-	// serial. For now we accept these non-conformant serials.
-	if serialNumber.Sign() == -1 {
-		return nil, errors.New("x509: serial number must be positive")
-	}
+	// Negative and over-long serial numbers are accepted so that
+	// non-conformant certificates can be reproduced.
 
 	if template.BasicConstraintsValid && template.MaxPathLen < -1 {
 		return nil, errors.New("x509: invalid MaxPathLen, must be greater or equal to -1")
