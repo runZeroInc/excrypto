@@ -279,7 +279,7 @@ func TestX509Limbo(t *testing.T) {
 				ekus = append(ekus, eku)
 			}
 
-			_, err := peer.Verify(VerifyOptions{
+			_, _, _, err := peer.Verify(VerifyOptions{
 				DNSName:       verifyDnsName,
 				Intermediates: intermediates,
 				Roots:         roots,

@@ -35,6 +35,9 @@ const (
 	// certificate has a name constraint which doesn't permit a DNS or
 	// other name (including IP address) in the leaf certificate.
 	CANotAuthorizedForThisName
+	CANotAuthorizedForThisEmail
+	CANotAuthorizedForThisIP
+	CANotAuthorizedForThisDirectory
 	// TooManyIntermediates results when a path length constraint is
 	// violated.
 	TooManyIntermediates
@@ -44,6 +47,8 @@ const (
 	// NameMismatch results when the subject name of a parent certificate
 	// does not match the issuer name in the child.
 	NameMismatch
+	NeverValid
+	IsSelfSigned
 	// NameConstraintsWithoutSANs is a legacy error and is no longer returned.
 	NameConstraintsWithoutSANs
 	// UnconstrainedName results when a CA certificate contains permitted
@@ -79,6 +84,12 @@ func (e CertificateInvalidError) Error() string {
 		return "x509: certificate has expired or is not yet valid: " + e.Detail
 	case CANotAuthorizedForThisName:
 		return "x509: a root or intermediate certificate is not authorized to sign for this name: " + e.Detail
+	case CANotAuthorizedForThisEmail:
+		return "x509: a root or intermediate certificate is not authorized to sign this email address"
+	case CANotAuthorizedForThisIP:
+		return "x509: a root or intermediate certificate is not authorized to sign this IP address"
+	case CANotAuthorizedForThisDirectory:
+		return "x509: a root or intermediate certificate is not authorized to sign in this directory"
 	case CANotAuthorizedForExtKeyUsage:
 		return "x509: a root or intermediate certificate is not authorized for an extended key usage: " + e.Detail
 	case TooManyIntermediates:
@@ -87,6 +98,10 @@ func (e CertificateInvalidError) Error() string {
 		return "x509: certificate specifies an incompatible key usage"
 	case NameMismatch:
 		return "x509: issuer name does not match subject from issuing certificate"
+	case NeverValid:
+		return "x509: certificate will never be valid"
+	case IsSelfSigned:
+		return "x509: certificate is not signed by a trusted root"
 	case NameConstraintsWithoutSANs:
 		return "x509: issuer has name constraints but leaf doesn't have a SAN extension"
 	case UnconstrainedName:
@@ -195,6 +210,10 @@ type VerifyOptions struct {
 	// DNSName, if set, is checked against the leaf certificate with
 	// Certificate.VerifyHostname or the platform verifier.
 	DNSName string
+
+	EmailAddress string
+
+	IPAddress net.IP
 
 	// Intermediates is an optional pool of certificates that are not trust
 	// anchors, but can be used to form a chain from the leaf certificate to a
@@ -546,7 +565,8 @@ func (c *Certificate) isValid(certType int, currentChain []*Certificate, opts *V
 // Certificates other than c in the returned chains should not be modified.
 //
 // WARNING: this function doesn't do any revocation checking.
-func (c *Certificate) Verify(opts VerifyOptions) ([][]*Certificate, error) {
+// VerifyWithOptions is the merged upstream verification entry point.
+func (c *Certificate) VerifyWithOptions(opts VerifyOptions) ([][]*Certificate, error) {
 	// Platform-specific verification needs the ASN.1 contents so
 	// this makes the behavior consistent across platforms.
 	if len(c.Raw) == 0 {
@@ -649,6 +669,50 @@ func (c *Certificate) Verify(opts VerifyOptions) ([][]*Certificate, error) {
 	}
 
 	return candidateChains, nil
+}
+
+// Verify verifies c against opts and separates candidate chains by validity
+// state. This is the legacy excrypto API.
+func (c *Certificate) Verify(opts VerifyOptions) (current, expired, never [][]*Certificate, err error) {
+	chains, err := c.VerifyWithOptions(opts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	current, expired, never = FilterByDate(chains, opts.CurrentTime)
+	return current, expired, never, nil
+}
+
+// FilterByDate divides candidate chains into current, expired, and never-valid
+// groups.
+func FilterByDate(chains [][]*Certificate, now time.Time) (current, expired, never [][]*Certificate) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for _, chain := range chains {
+		if len(chain) == 0 {
+			continue
+		}
+		lower := chain[0].NotBefore
+		upper := chain[0].NotAfter
+		for _, cert := range chain[1:] {
+			if cert.NotBefore.After(lower) {
+				lower = cert.NotBefore
+			}
+			if cert.NotAfter.Before(upper) {
+				upper = cert.NotAfter
+			}
+		}
+		valid := !now.Before(lower) && !now.After(upper)
+		wasValid := lower.Before(upper)
+		if valid {
+			current = append(current, chain)
+		} else if wasValid && now.After(upper) {
+			expired = append(expired, chain)
+		} else {
+			never = append(never, chain)
+		}
+	}
+	return current, expired, never
 }
 
 func appendToFreshChain(chain []*Certificate, cert *Certificate) []*Certificate {

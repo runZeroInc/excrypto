@@ -1900,7 +1900,7 @@ func TestASN1BitLength(t *testing.T) {
 }
 
 func TestVerifyEmptyCertificate(t *testing.T) {
-	if _, err := new(Certificate).Verify(VerifyOptions{}); err != errNotParsed {
+	if _, _, _, err := new(Certificate).Verify(VerifyOptions{}); err != errNotParsed {
 		t.Errorf("Verifying empty certificate resulted in unexpected error: %q (wanted %q)", err, errNotParsed)
 	}
 }

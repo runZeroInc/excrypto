@@ -2409,7 +2409,7 @@ func TestConstraintCases(t *testing.T) {
 				CurrentTime:   time.Unix(1500, 0),
 				KeyUsages:     test.requestedEKUs,
 			}
-			_, err = leafCert.Verify(verifyOpts)
+			_, _, _, err = leafCert.Verify(verifyOpts)
 
 			logInfo := false
 			if len(test.expectedError) == 0 {
@@ -2511,7 +2511,7 @@ func TestNameConstraintIPNonZeroHostBits(t *testing.T) {
 
 	roots := NewCertPool()
 	roots.AddCert(root)
-	if _, err := leaf.Verify(VerifyOptions{Roots: roots, CurrentTime: time.Unix(1500, 0)}); err == nil {
+	if _, _, _, err := leaf.Verify(VerifyOptions{Roots: roots, CurrentTime: time.Unix(1500, 0)}); err == nil {
 		t.Error("leaf with IP SAN inside excluded range was accepted")
 	} else if !strings.Contains(err.Error(), "excluded by constraint") {
 		t.Errorf("got error %q, want excluded-by-constraint", err)

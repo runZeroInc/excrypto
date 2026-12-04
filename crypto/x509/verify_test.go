@@ -452,7 +452,7 @@ func TestExpiredErrorUsesUTC(t *testing.T) {
 			want: "current time 2023-03-27T09:19:18Z is after 2023-03-27T08:19:18Z",
 		},
 	} {
-		_, err := leaf.Verify(VerifyOptions{Roots: NewCertPool(), CurrentTime: tc.now})
+		_, _, _, err := leaf.Verify(VerifyOptions{Roots: NewCertPool(), CurrentTime: tc.now})
 		var inval CertificateInvalidError
 		if !errors.As(err, &inval) || inval.Reason != Expired {
 			t.Fatalf("Verify at %v: got %v, want an Expired CertificateInvalidError", tc.now, err)
@@ -501,7 +501,7 @@ func testVerify(t *testing.T, test verifyTest, useSystemRoots bool) {
 		t.Fatalf("failed to parse leaf: %v", err)
 	}
 
-	chains, err := leaf.Verify(opts)
+	chains, _, _, err := leaf.Verify(opts)
 
 	if test.errorCallback == nil && err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1667,7 +1667,7 @@ func TestPathologicalChains(t *testing.T) {
 			}
 
 			start := time.Now()
-			_, err = leaf.Verify(VerifyOptions{
+			_, _, _, err = leaf.Verify(VerifyOptions{
 				Roots:         NewCertPool(),
 				Intermediates: intermediates,
 			})
@@ -1700,7 +1700,7 @@ func TestSystemRootsError(t *testing.T) {
 
 	systemRoots = nil
 
-	_, err = leaf.Verify(opts)
+	_, _, _, err = leaf.Verify(opts)
 	if _, ok := err.(SystemRootsError); !ok {
 		t.Errorf("error was not SystemRootsError: %v", err)
 	}
@@ -1759,7 +1759,7 @@ func TestIssue51759(t *testing.T) {
 	t.Run("leaf", func(t *testing.T) {
 		opts := VerifyOptions{CurrentTime: badCert.NotBefore.Add(time.Hour)}
 		expectedErr := "invalid leaf certificate"
-		_, err = badCert.Verify(opts)
+		_, _, _, err = badCert.Verify(opts)
 		if err == nil || (err.Error() != expectedErr && err.Error() != "x509: certificate signed by unknown authority") {
 			t.Fatalf("unexpected error: want %q, got %q", expectedErr, err)
 		}
@@ -1777,7 +1777,7 @@ func TestIssue51759(t *testing.T) {
 		}
 		opts.Intermediates.AddCert(badCert)
 		expectedErr := "SecCertificateCreateWithData: invalid certificate"
-		_, err = goodCert.Verify(opts)
+		_, _, _, err = goodCert.Verify(opts)
 		if err == nil || (err.Error() != expectedErr && err.Error() != "x509: certificate signed by unknown authority") {
 			t.Fatalf("unexpected error: want %q, got %q", expectedErr, err)
 		}
@@ -2430,7 +2430,7 @@ func TestPathBuilding(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			roots, intermediates, leaf := buildTrustGraph(t, tc.graph)
-			chains, err := leaf.Verify(VerifyOptions{
+			chains, _, _, err := leaf.Verify(VerifyOptions{
 				Roots:         roots,
 				Intermediates: intermediates,
 			})
@@ -2558,7 +2558,7 @@ func TestEKUEnforcement(t *testing.T) {
 				c.UnknownExtKeyUsage = tc.leaf.Unknown
 			}, intermediateCertificate, parent, k)
 
-			_, err := leaf.Verify(VerifyOptions{Roots: rootPool, Intermediates: interPool, KeyUsages: tc.verifyEKUs})
+			_, _, _, err := leaf.Verify(VerifyOptions{Roots: rootPool, Intermediates: interPool, KeyUsages: tc.verifyEKUs})
 			if err == nil && tc.err != "" {
 				t.Errorf("expected error")
 			} else if err != nil && err.Error() != tc.err {
@@ -2628,7 +2628,7 @@ func TestVerifyEKURootAsLeaf(t *testing.T) {
 			roots := NewCertPool()
 			roots.AddCert(root)
 
-			_, err = root.Verify(VerifyOptions{Roots: roots, KeyUsages: tc.verifyEKUs})
+			_, _, _, err = root.Verify(VerifyOptions{Roots: roots, KeyUsages: tc.verifyEKUs})
 			if err == nil && !tc.succeed {
 				t.Error("verification succeed")
 			} else if err != nil && tc.succeed {
@@ -3079,7 +3079,7 @@ func TestInvalidPolicyWithAnyKeyUsage(t *testing.T) {
 	roots.AddCert(root)
 	intermediates.AddCert(intermediate)
 
-	_, err := leaf.Verify(VerifyOptions{
+	_, _, _, err := leaf.Verify(VerifyOptions{
 		Roots:               roots,
 		Intermediates:       intermediates,
 		KeyUsages:           []ExtKeyUsage{ExtKeyUsageAny},
@@ -3144,7 +3144,7 @@ func TestCertificateChainSignedByECDSA(t *testing.T) {
 	inters.AddCert(inter)
 
 	wantErr := "certificate signed by unknown authority"
-	_, err = leaf.Verify(VerifyOptions{Intermediates: inters, Roots: NewCertPool()})
+	_, _, _, err = leaf.Verify(VerifyOptions{Intermediates: inters, Roots: NewCertPool()})
 	if !strings.Contains(err.Error(), wantErr) {
 		t.Errorf("got %v, want %q", err, wantErr)
 	}
@@ -3263,7 +3263,7 @@ func TestSystemVerifyInvalidUTF8DNSName(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Leaving Roots nil selects the platform verifier.
-	_, err = c.Verify(VerifyOptions{
+	_, _, _, err = c.Verify(VerifyOptions{
 		DNSName:     "\xff.example.com",
 		CurrentTime: c.NotBefore.Add(time.Hour),
 	})

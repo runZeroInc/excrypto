@@ -40,6 +40,7 @@ import (
 	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
 	"github.com/runZeroInc/excrypto/encoding/asn1"
 	"github.com/runZeroInc/excrypto/internal/godebug"
+	"github.com/weppos/publicsuffix-go/publicsuffix"
 	"io"
 	"math/big"
 	"net"
@@ -227,6 +228,14 @@ type publicKeyInfo struct {
 // RFC 5280,  4.2.1.1
 type authKeyId struct {
 	Id []byte `asn1:"optional,tag:0"`
+}
+
+// SignatureAlgorithmOID is the ASN.1 object identifier for a certificate
+// signature algorithm.
+type SignatureAlgorithmOID asn1.ObjectIdentifier
+
+func (oid SignatureAlgorithmOID) String() string {
+	return asn1.ObjectIdentifier(oid).String()
 }
 
 type SignatureAlgorithm int
@@ -651,6 +660,11 @@ var (
 // getPublicKeyAlgorithmFromOID returns the exposed PublicKeyAlgorithm
 // identifier for public key types supported in certificates and CSRs. Marshal
 // and Parse functions may support a different set of public key types.
+// GetSignatureAlgorithmFromAI returns the signature algorithm identified by ai.
+func GetSignatureAlgorithmFromAI(ai pkix.AlgorithmIdentifier) SignatureAlgorithm {
+	return getSignatureAlgorithmFromAI(ai)
+}
+
 func getPublicKeyAlgorithmFromOID(oid asn1.ObjectIdentifier) PublicKeyAlgorithm {
 	switch {
 	case oid.Equal(oidPublicKeyRSA):
@@ -834,6 +848,27 @@ const (
 	ExtKeyUsageMicrosoftKernelCodeSigning                        // msKernelCode
 )
 
+const (
+	ExtKeyUsageAppleCodeSigning ExtKeyUsage = iota + 100
+	ExtKeyUsageAppleCodeSigningDevelopment
+	ExtKeyUsageAppleSoftwareUpdateSigning
+	ExtKeyUsageAppleCodeSigningThirdParty
+	ExtKeyUsageAppleResourceSigning
+	ExtKeyUsageAppleIchatSigning
+	ExtKeyUsageAppleIchatEncryption
+	ExtKeyUsageAppleSystemIdentity
+	ExtKeyUsageAppleCryptoEnv
+	ExtKeyUsageAppleCryptoProductionEnv
+	ExtKeyUsageAppleCryptoMaintenanceEnv
+	ExtKeyUsageAppleCryptoTestEnv
+	ExtKeyUsageAppleCryptoDevelopmentEnv
+	ExtKeyUsageAppleCryptoQos
+	ExtKeyUsageAppleCryptoTier0Qos
+	ExtKeyUsageAppleCryptoTier1Qos
+	ExtKeyUsageAppleCryptoTier2Qos
+	ExtKeyUsageAppleCryptoTier3Qos
+)
+
 // extKeyUsageOIDs contains the mapping between an ExtKeyUsage and its OID.
 var extKeyUsageOIDs = []struct {
 	extKeyUsage ExtKeyUsage
@@ -853,6 +888,24 @@ var extKeyUsageOIDs = []struct {
 	{ExtKeyUsageNetscapeServerGatedCrypto, oidExtKeyUsageNetscapeServerGatedCrypto},
 	{ExtKeyUsageMicrosoftCommercialCodeSigning, oidExtKeyUsageMicrosoftCommercialCodeSigning},
 	{ExtKeyUsageMicrosoftKernelCodeSigning, oidExtKeyUsageMicrosoftKernelCodeSigning},
+	{ExtKeyUsageAppleCodeSigning, oidExtKeyUsageAppleCodeSigning},
+	{ExtKeyUsageAppleCodeSigningDevelopment, oidExtKeyUsageAppleCodeSigningDevelopment},
+	{ExtKeyUsageAppleSoftwareUpdateSigning, oidExtKeyUsageAppleSoftwareUpdateSigning},
+	{ExtKeyUsageAppleCodeSigningThirdParty, oidExtKeyUsageAppleCodeSigningThirdParty},
+	{ExtKeyUsageAppleResourceSigning, oidExtKeyUsageAppleResourceSigning},
+	{ExtKeyUsageAppleIchatSigning, oidExtKeyUsageAppleIchatSigning},
+	{ExtKeyUsageAppleIchatEncryption, oidExtKeyUsageAppleIchatEncryption},
+	{ExtKeyUsageAppleSystemIdentity, oidExtKeyUsageAppleSystemIdentity},
+	{ExtKeyUsageAppleCryptoEnv, oidExtKeyUsageAppleCryptoEnv},
+	{ExtKeyUsageAppleCryptoProductionEnv, oidExtKeyUsageAppleCryptoProductionEnv},
+	{ExtKeyUsageAppleCryptoMaintenanceEnv, oidExtKeyUsageAppleCryptoMaintenanceEnv},
+	{ExtKeyUsageAppleCryptoTestEnv, oidExtKeyUsageAppleCryptoTestEnv},
+	{ExtKeyUsageAppleCryptoDevelopmentEnv, oidExtKeyUsageAppleCryptoDevelopmentEnv},
+	{ExtKeyUsageAppleCryptoQos, oidExtKeyUsageAppleCryptoQos},
+	{ExtKeyUsageAppleCryptoTier0Qos, oidExtKeyUsageAppleCryptoTier0Qos},
+	{ExtKeyUsageAppleCryptoTier1Qos, oidExtKeyUsageAppleCryptoTier1Qos},
+	{ExtKeyUsageAppleCryptoTier2Qos, oidExtKeyUsageAppleCryptoTier2Qos},
+	{ExtKeyUsageAppleCryptoTier3Qos, oidExtKeyUsageAppleCryptoTier3Qos},
 }
 
 func extKeyUsageFromOID(oid asn1.ObjectIdentifier) (eku ExtKeyUsage, ok bool) {
@@ -897,7 +950,7 @@ type Certificate struct {
 
 	Signature             []byte
 	SignatureAlgorithm    SignatureAlgorithm
-	SignatureAlgorithmOID asn1.ObjectIdentifier
+	SignatureAlgorithmOID SignatureAlgorithmOID
 	PublicKeyAlgorithmOID asn1.ObjectIdentifier
 
 	PublicKeyAlgorithm PublicKeyAlgorithm
@@ -914,7 +967,8 @@ type Certificate struct {
 	// this can be used to extract non-critical extensions that are not
 	// parsed by this package. When marshaling certificates, the Extensions
 	// field is ignored, see ExtraExtensions.
-	Extensions []pkix.Extension
+	Extensions    []pkix.Extension
+	ExtensionsMap map[string]pkix.Extension
 
 	// ExtraExtensions contains extensions to be copied, raw, into any
 	// marshaled certificates. Values override any extensions that would
@@ -959,8 +1013,10 @@ type Certificate struct {
 	// interpreted as MaxPathLen not being set.
 	MaxPathLenZero bool
 
-	SubjectKeyId   []byte
-	AuthorityKeyId []byte
+	SubjectKeyId    []byte
+	AuthorityKeyId  []byte
+	IssuerUniqueId  asn1.BitString
+	SubjectUniqueId asn1.BitString
 
 	// RFC 5280, 4.2.2.1 (Authority Information Access)
 	OCSPServer            []string
@@ -987,8 +1043,10 @@ type Certificate struct {
 	IANRegisteredIDs  []asn1.ObjectIdentifier
 	IANURIs           []*url.URL
 
-	NoticeRefNumbers [][]NoticeNumber
-	UserNotices      [][]UserNotice
+	NoticeRefNumbers     [][]NoticeNumber
+	UserNotices          [][]UserNotice
+	ExplicitTexts        [][]asn1.RawValue
+	NoticeRefOrgnization [][]asn1.RawValue
 
 	// Name constraints
 	PermittedDNSDomainsCritical bool // if true then the name constraints are marked critical.
@@ -1006,6 +1064,11 @@ type Certificate struct {
 	ExcludedEdiPartyNames       []pkix.EDIPartyName
 	PermittedRegisteredIDs      []asn1.ObjectIdentifier
 	ExcludedRegisteredIDs       []asn1.ObjectIdentifier
+	PermittedX400Addresses      []string
+	ExcludedX400Addresses       []string
+
+	// FailedToParseNames contains certificate names that could not be parsed.
+	FailedToParseNames []asn1.RawValue
 
 	QualifierId                 [][]asn1.ObjectIdentifier
 	CPSuri                      [][]string
@@ -1046,7 +1109,13 @@ type Certificate struct {
 	// See CreateCertificate for context about how this field and the PolicyIdentifiers field
 	// interact.
 	// In Go 1.22, encoding/gob cannot handle and ignores this field.
-	Policies []OID
+	Policies         []OID
+	PermissiveErrors []error
+
+	// parsedDNSNames and parsedCommonName cache public-suffix parsing results
+	// for downstream compatibility callers.
+	parsedDNSNames   []ParsedDomainName
+	parsedCommonName *ParsedDomainName
 
 	// InhibitAnyPolicy and InhibitAnyPolicyZero indicate the presence and value
 	// of the inhibitAnyPolicy extension.
@@ -1121,6 +1190,45 @@ type PolicyMapping struct {
 	// SubjectDomainPolicy contains a OID the issuing certificate considers
 	// equivalent to IssuerDomainPolicy in the subject certificate.
 	SubjectDomainPolicy OID
+}
+
+// ParsedDomainName holds a domain name and its public-suffix parsing result.
+type ParsedDomainName struct {
+	DomainString string
+	ParsedDomain *publicsuffix.DomainName
+	ParseError   error
+}
+
+// GetParsedDNSNames returns parsed SAN DNS names, cached by default.
+func (c *Certificate) GetParsedDNSNames(invalidateCache bool) []ParsedDomainName {
+	if c.parsedDNSNames != nil && !invalidateCache {
+		return c.parsedDNSNames
+	}
+	c.parsedDNSNames = make([]ParsedDomainName, len(c.DNSNames))
+	for i, name := range c.DNSNames {
+		domain, err := publicsuffix.ParseFromListWithOptions(publicsuffix.DefaultList, name,
+			&publicsuffix.FindOptions{IgnorePrivate: true, DefaultRule: publicsuffix.DefaultRule})
+		c.parsedDNSNames[i] = ParsedDomainName{DomainString: name, ParsedDomain: domain, ParseError: err}
+	}
+	return c.parsedDNSNames
+}
+
+// GetParsedSubjectCommonName returns the parsed subject CommonName.
+func (c *Certificate) GetParsedSubjectCommonName(invalidateCache bool) ParsedDomainName {
+	if c.parsedCommonName != nil && !invalidateCache {
+		return *c.parsedCommonName
+	}
+	domain, err := publicsuffix.ParseFromListWithOptions(publicsuffix.DefaultList, c.Subject.CommonName,
+		&publicsuffix.FindOptions{IgnorePrivate: true, DefaultRule: publicsuffix.DefaultRule})
+	c.parsedCommonName = &ParsedDomainName{DomainString: c.Subject.CommonName, ParsedDomain: domain, ParseError: err}
+	return *c.parsedCommonName
+}
+
+// GeneralSubtreeRaw is the raw form of a name-constraint general subtree.
+type GeneralSubtreeRaw struct {
+	Data asn1.RawValue
+	Max  int
+	Min  int
 }
 
 // ErrUnsupportedAlgorithm results from attempting to perform an operation that
@@ -1311,10 +1419,52 @@ func (c *Certificate) CheckCRLSignature(crl *pkix.CertificateList) error {
 	return c.CheckSignature(algo, crl.TBSCertList.Raw, crl.SignatureValue.RightAlign())
 }
 
-type UnhandledCriticalExtension struct{}
+type UnhandledCriticalExtension struct {
+	ID      asn1.ObjectIdentifier
+	Message string
+}
 
 func (h UnhandledCriticalExtension) Error() string {
+	if h.Message != "" {
+		return fmt.Sprintf("x509: unhandled critical extension (%v): %s", h.ID, h.Message)
+	}
+	if len(h.ID) != 0 {
+		return fmt.Sprintf("x509: unhandled critical extension (%v)", h.ID)
+	}
 	return "x509: unhandled critical extension"
+}
+
+// ParseTBSCertificate parses the DER-encoded TBSCertificate body.
+func ParseTBSCertificate(asn1Data []byte) (*Certificate, error) {
+	var tbs tbsCertificate
+	rest, err := asn1.Unmarshal(asn1Data, &tbs)
+	if err != nil {
+		return nil, err
+	}
+	if len(rest) != 0 {
+		return nil, asn1.SyntaxError{Msg: "trailing data"}
+	}
+	cert := &Certificate{
+		RawTBSCertificate:     append([]byte(nil), tbs.Raw...),
+		Version:               tbs.Version + 1,
+		SerialNumber:          tbs.SerialNumber,
+		SignatureAlgorithm:    getSignatureAlgorithmFromAI(tbs.SignatureAlgorithm),
+		SignatureAlgorithmOID: SignatureAlgorithmOID(tbs.SignatureAlgorithm.Algorithm),
+		PublicKeyAlgorithmOID: tbs.PublicKey.Algorithm.Algorithm,
+		NotBefore:             tbs.Validity.NotBefore,
+		NotAfter:              tbs.Validity.NotAfter,
+		IssuerUniqueId:        tbs.UniqueId,
+		SubjectUniqueId:       tbs.SubjectUniqueId,
+		Extensions:            tbs.Extensions,
+	}
+	_, _ = asn1.Unmarshal(tbs.Issuer.FullBytes, &cert.Issuer)
+	_, _ = asn1.Unmarshal(tbs.Subject.FullBytes, &cert.Subject)
+	cert.RawIssuer = append([]byte(nil), tbs.Issuer.FullBytes...)
+	cert.RawSubject = append([]byte(nil), tbs.Subject.FullBytes...)
+	cert.RawSignatureAlgorithm, _ = asn1.Marshal(tbs.SignatureAlgorithm)
+	cert.PublicKeyAlgorithm = getPublicKeyAlgorithmFromOID(tbs.PublicKey.Algorithm.Algorithm)
+	cert.PublicKey, _ = parsePublicKey(&publicKeyInfo{Algorithm: tbs.PublicKey.Algorithm, PublicKey: tbs.PublicKey.PublicKey})
+	return cert, nil
 }
 
 type basicConstraints struct {
