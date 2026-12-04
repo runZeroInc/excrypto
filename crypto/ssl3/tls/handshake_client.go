@@ -715,6 +715,7 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 			c.sendAlert(alertUnexpectedMessage)
 			return err
 		}
+		c.kexAlgorithm, c.kexCurveID, c.kexPrimeBits = keyAgreementInfo(keyAgreement)
 
 		msg, err = c.readHandshake()
 		if err != nil {

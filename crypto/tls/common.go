@@ -178,42 +178,57 @@ func isPQKeyExchange(curve CurveID) bool {
 	}
 }
 
-// keyExchangeInfo returns a normalized description of the negotiated key
-// exchange. It is used while assembling ConnectionState.
-func keyExchangeInfo(version uint16, cipherSuiteID uint16, curve CurveID, didResume bool, peerCertificates []*x509.Certificate, localCertificate [][]byte) KeyExchangeInfo {
-	info := KeyExchangeInfo{Curve: curve}
+// SupportedCurveIDs returns every key exchange group this package can
+// negotiate as a client when it is listed in [Config.CurvePreferences], in the
+// package's preference order. Groups for which [CurveInfo] reports PostQuantum
+// are TLS 1.3 only. FIPS 140-3 mode may restrict the list further. The
+// returned slice is a new copy on every call.
+func SupportedCurveIDs() []CurveID {
+	return curvePreferenceOrder()
+}
 
-	switch curve {
+// CurveInfo describes the named group id as a key exchange. Algorithm is
+// "ECDHE" for elliptic curve and hybrid groups, "MLKEM" for pure ML-KEM, "DHE"
+// for finite-field groups, and empty for groups this package does not know.
+// CurveName is the IANA TLS Supported Groups name, or id.String() for an
+// unknown group. CurveInfo of zero is the zero KeyExchangeInfo.
+func CurveInfo(id CurveID) KeyExchangeInfo {
+	info := KeyExchangeInfo{Curve: id}
+	switch id {
+	case 0:
+		return KeyExchangeInfo{}
 	case CurveP256:
-		info.CurveName, info.ParameterSize = "P-256", 256
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "secp256r1", 256
 	case CurveP384:
-		info.CurveName, info.ParameterSize = "P-384", 384
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "secp384r1", 384
 	case CurveP521:
-		info.CurveName, info.ParameterSize = "P-521", 521
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "secp521r1", 521
 	case X25519:
-		info.CurveName, info.ParameterSize = "X25519", 255
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "x25519", 255
 	case X25519MLKEM768:
-		info.CurveName, info.ParameterSize = "X25519ML-KEM-768", 768
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "X25519MLKEM768", 768
 	case SecP256r1MLKEM768:
-		info.CurveName, info.ParameterSize = "P-256ML-KEM-768", 768
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "SecP256r1MLKEM768", 768
 	case SecP384r1MLKEM1024:
-		info.CurveName, info.ParameterSize = "P-384ML-KEM-1024", 1024
+		info.Algorithm, info.CurveName, info.ParameterSize = "ECDHE", "SecP384r1MLKEM1024", 1024
 	case MLKEM1024:
-		info.CurveName, info.ParameterSize = "ML-KEM-1024", 1024
+		info.Algorithm, info.CurveName, info.ParameterSize = "MLKEM", "MLKEM1024", 1024
 	case ffdhe2048Group:
-		info.CurveName, info.ParameterSize = "FFDHE-2048", 2048
+		info.Algorithm, info.CurveName, info.ParameterSize = "DHE", "ffdhe2048", 2048
 	default:
-		if curve != 0 {
-			info.CurveName = curve.String()
-		}
+		info.CurveName = id.String()
 	}
+	info.PostQuantum = isPQKeyExchange(id)
+	info.Hybrid = info.PostQuantum && id != MLKEM1024
+	return info
+}
+
+// keyExchangeInfo returns the KeyExchangeInfo reported in ConnectionState.
+func keyExchangeInfo(version uint16, cipherSuiteID uint16, curve CurveID, didResume bool, peerCertificates []*x509.Certificate, localCertificate [][]byte) KeyExchangeInfo {
+	info := CurveInfo(curve)
 
 	if version == VersionTLS13 {
-		if curve == ffdhe2048Group {
-			info.Algorithm = "DHE"
-		} else if curve != 0 {
-			info.Algorithm = "ECDHE"
-		} else if didResume {
+		if curve == 0 && didResume {
 			info.Algorithm = "PSK"
 		}
 		return info
@@ -318,21 +333,49 @@ var testingOnlyForceDowngradeCanary bool
 
 // KeyExchangeInfo describes the negotiated TLS key exchange.
 type KeyExchangeInfo struct {
-	// Algorithm is the key exchange algorithm, such as "ECDHE", "RSA", "DHE",
-	// or "PSK".
+	// Algorithm is the key exchange algorithm: "ECDHE" (including hybrid
+	// post-quantum groups), "MLKEM", "DHE", "RSA" (key transport), or "PSK"
+	// (TLS 1.3 resumption without a key share).
 	Algorithm string
 
 	// Curve is the negotiated named group. It is zero when the key exchange
 	// does not use a named group.
 	Curve CurveID
 
-	// CurveName is a human-readable name for the negotiated named group,
-	// such as "P-384", "X25519", or "ML-KEM-1024".
+	// CurveName is the IANA TLS Supported Groups name of Curve, such as
+	// "secp384r1", "x25519" or "X25519MLKEM768".
 	CurveName string
 
-	// ParameterSize is the size of the negotiated key exchange parameter in
-	// bits. For RSA key transport this is the RSA modulus size.
+	// ParameterSize is the key exchange parameter size in bits: the curve
+	// size, the ML-KEM parameter set (768 or 1024) for ML-KEM and hybrid
+	// groups, the prime size for finite-field DH, or the RSA modulus size for
+	// RSA key transport.
 	ParameterSize int
+
+	// PostQuantum reports whether Curve includes an ML-KEM component.
+	PostQuantum bool
+
+	// Hybrid reports whether Curve combines ML-KEM with a classical ECDH
+	// group.
+	Hybrid bool
+}
+
+// ServerExtensionsInfo lists the extensions a server sent during a client
+// handshake, as extension type codes in wire order.
+type ServerExtensionsInfo struct {
+	// HelloRetryRequest lists the HelloRetryRequest extensions, if the server
+	// sent one.
+	HelloRetryRequest []uint16
+
+	// ServerHello lists the ServerHello extensions.
+	ServerHello []uint16
+
+	// EncryptedExtensions lists the TLS 1.3 EncryptedExtensions extensions.
+	EncryptedExtensions []uint16
+
+	// SupportedGroups is the supported_groups list a TLS 1.3 server sent in
+	// EncryptedExtensions, in the server's order.
+	SupportedGroups []CurveID
 }
 
 // ConnectionState records basic TLS details about the connection.
@@ -434,6 +477,17 @@ type ConnectionState struct {
 
 	// ekm is a closure exposed via ExportKeyingMaterial.
 	ekm func(label string, context []byte, length int) ([]byte, error)
+
+	// PeerSignatureScheme is the signature scheme the peer used to sign the
+	// handshake: on a client, the server's TLS 1.3 CertificateVerify or TLS
+	// 1.2 ServerKeyExchange; on a server, the client's CertificateVerify. It
+	// is zero when the peer sent no signature with an explicit scheme, such
+	// as for resumption, RSA key transport, or TLS 1.0 and 1.1.
+	PeerSignatureScheme SignatureScheme
+
+	// ServerExtensions lists the extensions the server sent. It is set on
+	// client connections only.
+	ServerExtensions ServerExtensionsInfo
 
 	// testingOnlyPeerSignatureAlgorithm is the signature algorithm used by the
 	// peer to sign the handshake. It is not set for resumed connections.
@@ -951,6 +1005,20 @@ type Config struct {
 	// GODEBUG=tlsmlkem=0 or the GODEBUG=tlssecpmlkem=0 environment variable.
 	CurvePreferences []CurveID
 
+	// CipherSuitesTLS13, when non-nil, is the list of TLS 1.3 cipher suites a
+	// client offers, in the order given. IDs this package does not implement
+	// are dropped. A nil list offers the default TLS 1.3 suites. It is a
+	// client-side field: servers ignore it.
+	CipherSuitesTLS13 []uint16
+
+	// SignatureSchemes, when non-nil, is the signature_algorithms list a
+	// client offers for the server's handshake signature, in the order given
+	// and without filtering. The client then also sends
+	// signature_algorithms_cert with its default list, so certificate
+	// acceptance is unchanged. A nil list offers the default. It is a
+	// client-side field: servers ignore it.
+	SignatureSchemes []SignatureScheme
+
 	// DynamicRecordSizingDisabled disables adaptive sizing of TLS records.
 	// When true, the largest possible TLS record size is always used. When
 	// false, the size of TLS records may be adjusted in an attempt to
@@ -1185,6 +1253,8 @@ func (c *Config) Clone() *Config {
 		MinVersion:                          c.MinVersion,
 		MaxVersion:                          c.MaxVersion,
 		CurvePreferences:                    c.CurvePreferences,
+		CipherSuitesTLS13:                   c.CipherSuitesTLS13,
+		SignatureSchemes:                    c.SignatureSchemes,
 		DynamicRecordSizingDisabled:         c.DynamicRecordSizingDisabled,
 		Renegotiation:                       c.Renegotiation,
 		KeyLogWriter:                        c.KeyLogWriter,
@@ -1370,6 +1440,22 @@ func (c *Config) cipherSuites(aesGCMPreferred bool) []uint16 {
 		})
 	}
 	return cipherSuites
+}
+
+// cipherSuitesTLS13 returns the implemented entries of c.CipherSuitesTLS13 in
+// the configured order, subject to FIPS 140-3 restrictions.
+func (c *Config) cipherSuitesTLS13() []uint16 {
+	var suites []uint16
+	for _, id := range c.CipherSuitesTLS13 {
+		if cipherSuiteTLS13ByID(id) == nil || slices.Contains(suites, id) {
+			continue
+		}
+		if fips140Restrictions(c.noFIPS140Restrictions) && !slices.Contains(allowedCipherSuitesTLS13FIPS, id) {
+			continue
+		}
+		suites = append(suites, id)
+	}
+	return suites
 }
 
 // supportedCipherSuites returns the supported TLS 1.0–1.2 cipher suites in an

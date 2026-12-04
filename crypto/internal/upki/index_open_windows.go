@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 func readFilterFile(path string) ([]byte, error) {
@@ -20,7 +21,11 @@ func readFilterFile(path string) ([]byte, error) {
 }
 
 func openCacheFile(path string) (*os.File, error) {
-	dir, err := os.OpenRoot(filepath.Dir(path))
+	parent := filepath.Dir(path)
+	if info, err := os.Stat(parent); err == nil && !info.IsDir() {
+		return nil, syscall.ENOTDIR
+	}
+	dir, err := os.OpenRoot(parent)
 	if err != nil {
 		return nil, err
 	}

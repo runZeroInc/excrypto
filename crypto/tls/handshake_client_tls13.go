@@ -418,6 +418,8 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 		c.sendAlert(alertUnexpectedMessage)
 		return unexpectedMessageError(serverHello, msg)
 	}
+	c.serverExtensions.HelloRetryRequest = hs.serverHello.extensions
+	c.serverExtensions.ServerHello = serverHello.extensions
 	hs.serverHello = serverHello
 
 	if err := hs.checkServerHelloOrHRR(); err != nil {
@@ -554,6 +556,8 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 		return unexpectedMessageError(encryptedExtensions, msg)
 	}
 	c.ensureHandshakeLog().EncryptedExtensions = encryptedExtensions.MakeLog()
+	c.serverExtensions.EncryptedExtensions = encryptedExtensions.extensions
+	c.serverExtensions.SupportedGroups = encryptedExtensions.supportedCurves
 
 	if err := checkALPN(hs.hello.alpnProtocols, encryptedExtensions.alpnProtocol, c.quic != nil); err != nil {
 		// RFC 8446 specifies that no_application_protocol is sent by servers, but

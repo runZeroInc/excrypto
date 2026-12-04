@@ -60,6 +60,8 @@ type Conn struct {
 	ClientCertificateRequested bool
 	// ClientCertificateRequest stores the full certificate request.
 	ClientCertificateRequest *ClientCertificateRequest
+	// serverExtensions records the server's extensions on the client side.
+	serverExtensions ServerExtensionsInfo
 	// handshakeLog accumulates JSON-marshalable records for every handshake
 	// message exchanged on this connection. See [Conn.GetHandshakeLog].
 	handshakeLog *ServerHandshake
@@ -1806,6 +1808,12 @@ func (c *Conn) connectionStateLocked() ConnectionState {
 	state.DidResume = c.didResume
 	state.HelloRetryRequest = c.didHRR
 	state.testingOnlyPeerSignatureAlgorithm = c.peerSigAlg
+	// A server records its own ServerKeyExchange scheme until a client
+	// CertificateVerify replaces it.
+	if c.isClient || len(c.peerCertificates) != 0 {
+		state.PeerSignatureScheme = c.peerSigAlg
+	}
+	state.ServerExtensions = c.serverExtensions
 	state.CurveID = c.curveID
 	state.NegotiatedProtocolIsMutual = true
 	state.ServerName = c.serverName

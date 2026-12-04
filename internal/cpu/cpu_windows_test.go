@@ -12,7 +12,7 @@ import (
 )
 
 func TestARM64WindowsFeatures(t *testing.T) {
-	if runtime.GOARCH != "amd64" {
+	if runtime.GOARCH != "arm64" {
 		return
 	}
 

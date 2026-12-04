@@ -1018,6 +1018,10 @@ func TestCloneNonFuncFields(t *testing.T) {
 			f.Set(reflect.ValueOf([]uint16{1, 2}))
 		case "CurvePreferences":
 			f.Set(reflect.ValueOf([]CurveID{CurveP256}))
+		case "CipherSuitesTLS13":
+			f.Set(reflect.ValueOf([]uint16{TLS_AES_128_GCM_SHA256}))
+		case "SignatureSchemes":
+			f.Set(reflect.ValueOf([]SignatureScheme{ECDSAWithP256AndSHA256}))
 		case "Renegotiation":
 			f.Set(reflect.ValueOf(RenegotiateOnceAsClient))
 		case "EncryptedClientHelloConfigList":

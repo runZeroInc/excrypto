@@ -121,6 +121,12 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	if maxVersion >= VersionTLS12 {
 		hello.supportedSignatureAlgorithms, hello.supportedSignatureAlgorithmsCert =
 			advertisedSignatureAlgorithms(minVersion, maxVersion, fips140Restrictions(config.noFIPS140Restrictions))
+		if config.SignatureSchemes != nil {
+			if hello.supportedSignatureAlgorithmsCert == nil {
+				hello.supportedSignatureAlgorithmsCert = hello.supportedSignatureAlgorithms
+			}
+			hello.supportedSignatureAlgorithms = slices.Clone(config.SignatureSchemes)
+		}
 	}
 
 	var keyShareKeys *keySharePrivateKeys
@@ -130,7 +136,13 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 			hello.cipherSuites = nil
 		}
 
-		if fips140Restrictions(config.noFIPS140Restrictions) {
+		if config.CipherSuitesTLS13 != nil {
+			suites := config.cipherSuitesTLS13()
+			if len(suites) == 0 {
+				return nil, nil, nil, errors.New("tls: no supported TLS 1.3 cipher suites in CipherSuitesTLS13")
+			}
+			hello.cipherSuites = append(hello.cipherSuites, suites...)
+		} else if fips140Restrictions(config.noFIPS140Restrictions) {
 			hello.cipherSuites = append(hello.cipherSuites, allowedCipherSuitesTLS13FIPS...)
 		} else if hasAESGCMHardwareSupport {
 			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13...)
@@ -240,6 +252,8 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	// need to be reset.
 	c.didResume = false
 	c.curveID = 0
+	c.peerSigAlg = 0
+	c.serverExtensions = ServerExtensionsInfo{}
 
 	hello, keyShareKeys, ech, err := c.makeClientHello()
 	if err != nil {
@@ -327,6 +341,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 
 	// Handshake-log: record inbound ServerHello.
 	c.ensureHandshakeLog().ServerHello = serverHello.MakeLog()
+	c.serverExtensions.ServerHello = serverHello.extensions
 
 	if err := c.pickTLSVersion(serverHello); err != nil {
 		return err

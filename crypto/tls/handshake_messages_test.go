@@ -94,6 +94,9 @@ func TestMarshalUnmarshal(t *testing.T) {
 					t.original = nil
 				case *serverHelloMsg:
 					t.original = nil
+					t.extensions = nil
+				case *encryptedExtensionsMsg:
+					t.extensions = nil
 				}
 
 				if !reflect.DeepEqual(m1, m) {
@@ -301,6 +304,11 @@ func (*encryptedExtensionsMsg) Generate(rand *rand.Rand, size int) reflect.Value
 	}
 	if rand.Intn(10) > 5 {
 		m.earlyData = true
+	}
+	if rand.Intn(10) > 5 {
+		for i := 0; i < rand.Intn(5)+1; i++ {
+			m.supportedCurves = append(m.supportedCurves, CurveID(rand.Intn(30000)+1))
+		}
 	}
 
 	return reflect.ValueOf(m)

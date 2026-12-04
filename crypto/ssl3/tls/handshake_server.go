@@ -371,6 +371,7 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 		hs.finishedHash.Write(skx.marshal())
 		c.writeRecord(recordTypeHandshake, skx.marshal())
 		c.handshakeLog.ServerKeyExchange = skx.MakeLog(keyAgreement)
+		c.kexAlgorithm, c.kexCurveID, c.kexPrimeBits = keyAgreementInfo(keyAgreement)
 	}
 
 	if c.config.ClientAuth >= RequestClientCert {

@@ -289,20 +289,52 @@ type ConnectionState struct {
 	ClientCertificateRequest   *utls.ClientCertificateRequest // the client certificate request details
 }
 
-func legacyKeyExchangeInfo(_ uint16, cipherSuite uint16, peerCertificates []*x509.Certificate) utls.KeyExchangeInfo {
-	info := utls.KeyExchangeInfo{}
+// legacyKeyExchangeInfo describes a key exchange from the cipher suite and,
+// when known, the algorithm, named group and DH prime size observed in the
+// ServerKeyExchange.
+func legacyKeyExchangeInfo(version, cipherSuite uint16, peerCertificates []*x509.Certificate, algorithm string, curve CurveID, primeBits int) utls.KeyExchangeInfo {
+	info := utls.CurveInfo(utls.CurveID(curve))
 	name := nameForSuite(cipherSuite)
-	if strings.Contains(name, "_ECDHE_") {
+	switch {
+	case algorithm != "":
+		info.Algorithm = algorithm
+	case version == utls.VersionTLS13 || curve != 0:
+		// The named group determines the algorithm.
+	case strings.Contains(name, "_ECDHE_"):
 		info.Algorithm = "ECDHE"
-	} else if strings.Contains(name, "_RSA_WITH_") {
+	case strings.Contains(name, "_DHE_") || strings.Contains(name, "_DH_anon_"):
+		info.Algorithm = "DHE"
+	case strings.HasPrefix(name, "TLS_RSA_"):
 		info.Algorithm = "RSA"
 	}
-	if info.Algorithm == "RSA" && len(peerCertificates) != 0 {
-		if publicKey, ok := peerCertificates[0].PublicKey.(*rsa.PublicKey); ok {
-			info.ParameterSize = publicKey.N.BitLen()
+	switch info.Algorithm {
+	case "DHE":
+		if curve == 0 {
+			info.ParameterSize = primeBits
+		}
+	case "RSA":
+		if len(peerCertificates) != 0 {
+			if publicKey, ok := peerCertificates[0].PublicKey.(*rsa.PublicKey); ok {
+				info.ParameterSize = publicKey.N.BitLen()
+			}
 		}
 	}
 	return info
+}
+
+// keyAgreementInfo returns the algorithm, named group and DH prime size that
+// ka holds after a ServerKeyExchange was generated or processed.
+func keyAgreementInfo(ka keyAgreement) (algorithm string, curve CurveID, primeBits int) {
+	switch ka := ka.(type) {
+	case *ecdheKeyAgreement:
+		return "ECDHE", CurveID(ka.curveID), 0
+	case *dheKeyAgreement:
+		if ka.p != nil {
+			primeBits = ka.p.BitLen()
+		}
+		return "DHE", 0, primeBits
+	}
+	return "", 0, 0
 }
 
 // ConnectionStateFromStdlibTLS returns a zcrypto/tls.Connection state from a crypto/tls.ConnectionState
@@ -338,7 +370,8 @@ func ConnectionStateFromStdlibTLS(tlsState rtls.ConnectionState) *ConnectionStat
 		}
 		state.VerifiedChains = append(state.VerifiedChains, chainCopy)
 	}
-	state.KeyExchange = legacyKeyExchangeInfo(tlsState.Version, tlsState.CipherSuite, state.PeerCertificates)
+	state.CurveID = CurveID(tlsState.CurveID)
+	state.KeyExchange = legacyKeyExchangeInfo(tlsState.Version, tlsState.CipherSuite, state.PeerCertificates, "", state.CurveID, 0)
 	return state
 }
 

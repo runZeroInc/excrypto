@@ -800,6 +800,10 @@ type serverHelloMsg struct {
 	cookie        []byte
 	selectedGroup CurveID
 
+	// extensions lists the extension types in wire order. It is populated by
+	// unmarshal only.
+	extensions []uint16
+
 	// personality, when set, puts the extensions this message carries into the
 	// order the modelled stack emits them. It is set on the server side only,
 	// and only from Config.Personality, so it is nil for every other caller
@@ -968,6 +972,7 @@ func (m *serverHelloMsg) unmarshal(data []byte) bool {
 			return false
 		}
 		seenExts[extension] = true
+		m.extensions = append(m.extensions, extension)
 
 		switch extension {
 		case extensionStatusRequest:
@@ -1071,6 +1076,11 @@ type encryptedExtensionsMsg struct {
 	earlyData               bool
 	echRetryConfigs         []byte
 	serverNameAck           bool
+	supportedCurves         []CurveID
+
+	// extensions lists the extension types in wire order. It is populated by
+	// unmarshal only.
+	extensions []uint16
 }
 
 func (m *encryptedExtensionsMsg) marshal() ([]byte, error) {
@@ -1110,10 +1120,39 @@ func (m *encryptedExtensionsMsg) marshal() ([]byte, error) {
 				b.AddUint16(extensionServerName)
 				b.AddUint16(0) // empty extension_data
 			}
+			if len(m.supportedCurves) > 0 {
+				// RFC 8446, Section 4.2.7
+				b.AddUint16(extensionSupportedCurves)
+				b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+					b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+						for _, curve := range m.supportedCurves {
+							b.AddUint16(uint16(curve))
+						}
+					})
+				})
+			}
 		})
 	})
 
 	return b.Bytes()
+}
+
+// parseSupportedCurves parses a supported_groups extension body. It returns
+// nil if the body is malformed or empty.
+func parseSupportedCurves(data cryptobyte.String) []CurveID {
+	var list cryptobyte.String
+	if !data.ReadUint16LengthPrefixed(&list) || !data.Empty() || list.Empty() {
+		return nil
+	}
+	var curves []CurveID
+	for !list.Empty() {
+		var curve uint16
+		if !list.ReadUint16(&curve) {
+			return nil
+		}
+		curves = append(curves, CurveID(curve))
+	}
+	return curves
 }
 
 func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
@@ -1139,6 +1178,7 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 			return false
 		}
 		seenExts[extension] = true
+		m.extensions = append(m.extensions, extension)
 
 		switch extension {
 		case extensionALPN:
@@ -1152,6 +1192,11 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 				return false
 			}
 			m.alpnProtocol = string(proto)
+		case extensionSupportedCurves:
+			// RFC 8446, Section 4.2.7. A malformed list is ignored, as the
+			// extension is informational.
+			m.supportedCurves = parseSupportedCurves(extData)
+			continue
 		case extensionQUICTransportParameters:
 			m.quicTransportParameters = make([]byte, len(extData))
 			if !extData.CopyBytes(m.quicTransportParameters) {
