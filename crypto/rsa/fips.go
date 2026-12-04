@@ -219,6 +219,12 @@ func EncryptOAEPWithOptions(random io.Reader, pub *PublicKey, msg []byte, opts *
 	if opts.MGFHash != 0 && !opts.MGFHash.Available() {
 		return nil, errors.New("crypto/rsa: requested hash function unavailable: " + opts.MGFHash.String())
 	}
+	if fips140only.Enforced() && !fips140only.ApprovedHash(opts.Hash.New()) {
+		return nil, errors.New("crypto/rsa: use of hash functions other than SHA-2 or SHA-3 is not allowed in FIPS 140-only mode")
+	}
+	if opts.MGFHash != 0 && fips140only.Enforced() && !fips140only.ApprovedHash(opts.MGFHash.New()) {
+		return nil, errors.New("crypto/rsa: use of hash functions other than SHA-2 or SHA-3 is not allowed in FIPS 140-only mode")
+	}
 	if opts.MGFHash == 0 {
 		return encryptOAEP(opts.Hash.New(), opts.Hash.New(), random, pub, msg, opts.Label)
 	}

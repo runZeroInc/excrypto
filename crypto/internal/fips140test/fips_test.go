@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -41,10 +42,6 @@ import (
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140/sha512"
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140/tls12"
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140/tls13"
-	"runtime"
-	"runtime/debug"
-	"strings"
-	"testing"
 )
 
 func moduleStatus(t *testing.T) {

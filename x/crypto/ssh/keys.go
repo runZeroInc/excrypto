@@ -1227,6 +1227,8 @@ func (s *wrappedSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm
 // keys must use P-256, P-384 or P-521.
 func NewPublicKey(key interface{}) (PublicKey, error) {
 	switch key := key.(type) {
+	case *dsa.PublicKey:
+		return (*dsaPublicKey)(key), nil
 	case *rsa.PublicKey:
 		return (*rsaPublicKey)(key), nil
 	case *ecdsa.PublicKey:

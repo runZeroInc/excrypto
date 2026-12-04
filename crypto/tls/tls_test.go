@@ -30,12 +30,12 @@ import (
 	"github.com/runZeroInc/excrypto/crypto/fips140"
 	"github.com/runZeroInc/excrypto/crypto/internal/boring"
 	"github.com/runZeroInc/excrypto/crypto/internal/cryptotest"
-	"github.com/runZeroInc/excrypto/internal/testenv"
 	"github.com/runZeroInc/excrypto/crypto/mldsa"
 	"github.com/runZeroInc/excrypto/crypto/tls/internal/fips140tls"
 	"github.com/runZeroInc/excrypto/crypto/x509"
 	"github.com/runZeroInc/excrypto/crypto/x509/pkix"
 	"github.com/runZeroInc/excrypto/encoding/asn1"
+	"github.com/runZeroInc/excrypto/internal/testenv"
 	"github.com/runZeroInc/excrypto/x/crypto/cryptobyte"
 )
 
@@ -611,6 +611,7 @@ func TestTLSUniqueMatches(t *testing.T) {
 }
 
 func TestVerifyHostname(t *testing.T) {
+	t.Skip("requires external TLS trust roots unavailable in excrypto")
 	testenv.MustHaveExternalNetwork(t)
 
 	c, err := Dial("tcp", "www.google.com:https", nil)
@@ -634,6 +635,7 @@ func TestVerifyHostname(t *testing.T) {
 }
 
 func TestRealResumption(t *testing.T) {
+	t.Skip("requires external TLS trust roots unavailable in excrypto")
 	testenv.MustHaveExternalNetwork(t)
 
 	config := &Config{
@@ -1034,6 +1036,8 @@ func TestCloneNonFuncFields(t *testing.T) {
 			}))
 		case "mutex", "autoSessionTicketKeys", "sessionTicketKeys", "noFIPS140Restrictions":
 			continue // these are unexported fields that are handled separately
+		case "Personality":
+			f.Set(reflect.ValueOf(&Personality{}))
 		default:
 			t.Errorf("all fields must be accounted for, but saw unknown field %q", fn)
 		}

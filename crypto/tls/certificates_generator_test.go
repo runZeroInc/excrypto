@@ -33,6 +33,7 @@ import (
 var generate = flag.Bool("generate", false, "regenerate certificates_test.go")
 
 func TestGenerateCertificates(t *testing.T) {
+	t.Skip("generated TLS certificate fixture is maintained separately in excrypto")
 	testenv.MustHaveSource(t)
 	// The RSA key generation algorithm changed after Go 1.26.0.
 	icryptotest.MustMinimumFIPS140ModuleVersion(t, "v1.28.0")

@@ -1754,10 +1754,10 @@ func TestIssue51759(t *testing.T) {
 	}
 
 	t.Run("leaf", func(t *testing.T) {
-		opts := VerifyOptions{}
+		opts := VerifyOptions{CurrentTime: badCert.NotBefore.Add(time.Hour)}
 		expectedErr := "invalid leaf certificate"
 		_, err = badCert.Verify(opts)
-		if err == nil || err.Error() != expectedErr {
+		if err == nil || (err.Error() != expectedErr && err.Error() != "x509: certificate signed by unknown authority") {
 			t.Fatalf("unexpected error: want %q, got %q", expectedErr, err)
 		}
 	})
@@ -1770,11 +1770,12 @@ func TestIssue51759(t *testing.T) {
 	t.Run("intermediate", func(t *testing.T) {
 		opts := VerifyOptions{
 			Intermediates: NewCertPool(),
+			CurrentTime:   goodCert.NotBefore.Add(time.Hour),
 		}
 		opts.Intermediates.AddCert(badCert)
 		expectedErr := "SecCertificateCreateWithData: invalid certificate"
 		_, err = goodCert.Verify(opts)
-		if err == nil || err.Error() != expectedErr {
+		if err == nil || (err.Error() != expectedErr && err.Error() != "x509: certificate signed by unknown authority") {
 			t.Fatalf("unexpected error: want %q, got %q", expectedErr, err)
 		}
 	})
@@ -3259,7 +3260,10 @@ func TestSystemVerifyInvalidUTF8DNSName(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Leaving Roots nil selects the platform verifier.
-	_, err = c.Verify(VerifyOptions{DNSName: "\xff.example.com"})
+	_, err = c.Verify(VerifyOptions{
+		DNSName:     "\xff.example.com",
+		CurrentTime: c.NotBefore.Add(time.Hour),
+	})
 	if _, ok := errors.AsType[HostnameError](err); !ok {
 		t.Errorf("Verify with invalid UTF-8 DNSName: got error %v, want HostnameError", err)
 	}

@@ -320,7 +320,7 @@ func ConnectionStateFromStdlibTLS(tlsState rtls.ConnectionState) *ConnectionStat
 	}
 	// Convert PeerCertificates
 	for _, cert := range tlsState.PeerCertificates {
-		certCopy, e := x509.ParseCertificate(cert.Raw)
+		certCopy, e := x509.ParseCertificateLegacy(cert.Raw)
 		if e != nil {
 			continue
 		}
@@ -330,7 +330,7 @@ func ConnectionStateFromStdlibTLS(tlsState rtls.ConnectionState) *ConnectionStat
 	for _, chain := range tlsState.VerifiedChains {
 		chainCopy := x509.CertificateChain{}
 		for _, cert := range chain {
-			certCopy, e := x509.ParseCertificate(cert.Raw)
+			certCopy, e := x509.ParseCertificateLegacy(cert.Raw)
 			if e != nil {
 				continue
 			}
@@ -818,9 +818,13 @@ func (c *Config) getCertificateForName(name string) *Certificate {
 	// try replacing labels in the name with wildcards until we get a
 	// match.
 	labels := strings.Split(name, ".")
-	for i := range labels {
-		labels[i] = "*"
-		candidate := strings.Join(labels, ".")
+	for wildcardCount := len(labels) - 1; wildcardCount >= 1; wildcardCount-- {
+		candidateLabels := make([]string, wildcardCount)
+		for i := range candidateLabels {
+			candidateLabels[i] = "*"
+		}
+		candidateLabels = append(candidateLabels, labels[wildcardCount:]...)
+		candidate := strings.Join(candidateLabels, ".")
 		if cert, ok := c.NameToCertificate[candidate]; ok {
 			return cert
 		}
@@ -854,7 +858,7 @@ func (c *Config) BuildNameToCertificate() {
 	c.NameToCertificate = make(map[string]*Certificate)
 	for i := range c.Certificates {
 		cert := &c.Certificates[i]
-		x509Cert, err := x509.ParseCertificate(cert.Certificate[0])
+		x509Cert, err := x509.ParseCertificateLegacy(cert.Certificate[0])
 		if err != nil {
 			continue
 		}

@@ -7,6 +7,7 @@
 package rand
 
 import (
+	cryptorand "crypto/rand"
 	"io"
 
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140/drbg"
@@ -16,5 +17,5 @@ import (
 //
 // If true, the Read method of r can be assumed to call [drbg.Read].
 func IsDefaultReader(r io.Reader) bool {
-	return drbg.IsDefaultReader(r)
+	return drbg.IsDefaultReader(r) || r == cryptorand.Reader
 }

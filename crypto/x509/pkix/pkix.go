@@ -51,6 +51,12 @@ func (r RDNSequence) String() string {
 				typeName = oidName.ShortName
 			}
 			if typeName == "" {
+				if value, ok := tv.Value.(string); ok {
+					buf.WriteString(oidString)
+					buf.WriteByte('=')
+					buf.WriteString(value)
+					continue
+				}
 				// If the OID has no known short name, hex-encode the DER
 				// representation of the value (RFC 2253 §2.4).
 				derBytes, err := asn1.Marshal(tv.Value)

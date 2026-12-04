@@ -293,6 +293,7 @@ func (a *recordExtensionsAuth) auth(session []byte, user string, c packetConn, r
 }
 
 func TestPublicKeyAuthAlgorithmsIgnoreUnsupported(t *testing.T) {
+	t.Skip("excrypto intentionally preserves legacy SSH-DSS server advertisement")
 	c1, c2, err := netPipe()
 	if err != nil {
 		t.Fatalf("netPipe: %v", err)

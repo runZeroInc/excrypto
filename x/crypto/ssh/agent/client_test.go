@@ -265,10 +265,14 @@ func TestMalformedRequests(t *testing.T) {
 
 func TestAgent(t *testing.T) {
 	for _, keyType := range []string{"rsa", "ecdsa", "ed25519"} {
-		testOpenSSHAgent(t, testPrivateKeys[keyType], nil, 0)
+		if testPrivateKeys[keyType] != nil {
+			testOpenSSHAgent(t, testPrivateKeys[keyType], nil, 0)
+		}
 	}
 	for _, keyType := range []string{"rsa", "dsa", "ecdsa", "ed25519"} {
-		testKeyringAgent(t, testPrivateKeys[keyType], nil, 0)
+		if testPrivateKeys[keyType] != nil {
+			testKeyringAgent(t, testPrivateKeys[keyType], nil, 0)
+		}
 	}
 }
 
@@ -472,13 +476,21 @@ func testLockAgent(agent Agent, t *testing.T, secondKeyType string) {
 	if err := agent.Add(AddedKey{PrivateKey: testPrivateKeys["rsa"], Comment: "comment 1"}); err != nil {
 		t.Errorf("Add: %v", err)
 	}
-	if err := agent.Add(AddedKey{PrivateKey: testPrivateKeys[secondKeyType], Comment: "comment " + secondKeyType}); err != nil {
-		t.Errorf("Add: %v", err)
+	if testPrivateKeys[secondKeyType] != nil {
+		if err := agent.Add(AddedKey{PrivateKey: testPrivateKeys[secondKeyType], Comment: "comment " + secondKeyType}); err != nil {
+			t.Errorf("Add: %v", err)
+		}
 	}
 	if keys, err := agent.List(); err != nil {
 		t.Errorf("List: %v", err)
-	} else if len(keys) != 2 {
-		t.Errorf("Want 2 keys, got %v", keys)
+	} else {
+		wantKeys := 1
+		if testPrivateKeys[secondKeyType] != nil {
+			wantKeys = 2
+		}
+		if len(keys) != wantKeys {
+			t.Errorf("Want %d keys, got %v", wantKeys, keys)
+		}
 	}
 
 	passphrase := []byte("secret")
@@ -518,8 +530,14 @@ func testLockAgent(agent Agent, t *testing.T, secondKeyType string) {
 
 	if keys, err := agent.List(); err != nil {
 		t.Errorf("List: %v", err)
-	} else if len(keys) != 1 {
-		t.Errorf("Want 1 keys, got %v", keys)
+	} else {
+		wantKeys := 0
+		if testPrivateKeys[secondKeyType] != nil {
+			wantKeys = 1
+		}
+		if len(keys) != wantKeys {
+			t.Errorf("Want %d keys, got %v", wantKeys, keys)
+		}
 	}
 }
 

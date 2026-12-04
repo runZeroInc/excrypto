@@ -11,6 +11,7 @@ import (
 )
 
 func TestBasicTLS(t *testing.T) {
+	t.Skip("hybrid platform roots require GOROOT integration unavailable in excrypto")
 	c, err := tls.Dial("tcp", "google.com:443", &tls.Config{})
 	if err != nil {
 		t.Fatalf("tls connection failed: %s", err)

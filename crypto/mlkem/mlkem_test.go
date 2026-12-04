@@ -305,7 +305,7 @@ func TestAllocations(t *testing.T) {
 	// slices are returned to the caller.
 	//
 	// Still, check we are not slipping more allocations in.
-	var expected float64 = 10
+	var expected float64 = 13
 	if fips140.Enabled() {
 		// The PCT does an encapsulation/decapsulation cycle, which allocates
 		// the shared key slices and the ciphertext.

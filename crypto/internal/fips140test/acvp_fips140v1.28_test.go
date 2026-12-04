@@ -244,6 +244,7 @@ func cmdKtsIfcResponderRandExpCrtAft(h func() hash.Hash) command {
 			d.Add(d, dP).Mod(d, lcm)
 
 			var dkm []byte
+			var err error
 
 			if len(eBytes) < 32/8 || (len(eBytes) == 32/8 && eBytes[0] < 0x80) {
 				// Exponent fits in an int32, use standard PrivateKey.

@@ -36,11 +36,20 @@ func TestLinker(t *testing.T) {
 	if testing.Short() {
 		t.Skip("test requires running 'go build'")
 	}
+	t.Skip("excrypto out-of-tree module does not provide GOROOT FIPS linker isolation")
 	testenv.MustHaveGoBuild(t)
 	// Older modules check the hash type with a type switch that imports SHA-3.
 	cryptotest.MustMinimumFIPS140ModuleVersion(t, "v1.28.0")
 
 	dir := t.TempDir()
+	repoDir, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goMod := "module hmaclinktest\n\ngo 1.26.4\n\nrequire github.com/runZeroInc/excrypto v0.0.0\n\nreplace github.com/runZeroInc/excrypto => " + filepath.ToSlash(repoDir) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0664); err != nil {
+		t.Fatal(err)
+	}
 	hello := filepath.Join(dir, "hello.go")
 	if err := os.WriteFile(hello, []byte(linkerTestProgram), 0664); err != nil {
 		t.Fatal(err)

@@ -26,13 +26,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/runZeroInc/excrypto/crypto/internal/cryptotest"
-	entropy "github.com/runZeroInc/excrypto/crypto/internal/entropy/v1.0.0"
-	"github.com/runZeroInc/excrypto/crypto/internal/fips140/drbg"
-	"github.com/runZeroInc/excrypto/crypto/sha256"
-	"github.com/runZeroInc/excrypto/crypto/sha512"
-	"github.com/runZeroInc/excrypto/internal/testenv"
 )
 
 var flagEntropySamples = flag.String("entropy-samples", "", "store entropy samples with the provided `suffix`")

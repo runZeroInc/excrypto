@@ -308,15 +308,16 @@ func parseExtension(der cryptobyte.String) (pkix.Extension, error) {
 	return ext, nil
 }
 
-func parsePublicKey(keyData *publicKeyInfo) (any, error) {
+func parsePublicKey(keyData *publicKeyInfo, permissive ...bool) (any, error) {
 	oid := keyData.Algorithm.Algorithm
 	params := keyData.Algorithm.Parameters
 	data := keyData.PublicKey.RightAlign()
+	allowMissingRSAParams := len(permissive) != 0 && permissive[0]
 	switch {
 	case oid.Equal(oidPublicKeyRSA):
 		// RSA public keys must have a NULL in the parameters.
 		// See RFC 3279, Section 2.3.1.
-		if !bytes.Equal(params.FullBytes, asn1.NullBytes) {
+		if !allowMissingRSAParams && !bytes.Equal(params.FullBytes, asn1.NullBytes) {
 			return nil, errors.New("x509: RSA key missing NULL parameters")
 		}
 
@@ -1020,7 +1021,7 @@ func processExtensions(out *Certificate) error {
 
 var x509negativeserial = godebug.New("x509negativeserial")
 
-func parseCertificate(der []byte) (*Certificate, error) {
+func parseCertificate(der []byte, permissive ...bool) (*Certificate, error) {
 	cert := &Certificate{}
 
 	input := cryptobyte.String(der)
@@ -1148,7 +1149,7 @@ func parseCertificate(der []byte) (*Certificate, error) {
 		cert.PublicKey, err = parsePublicKey(&publicKeyInfo{
 			Algorithm: pkAI,
 			PublicKey: spk,
-		})
+		}, permissive...)
 		if err != nil {
 			return nil, err
 		}
@@ -1212,6 +1213,20 @@ func parseCertificate(der []byte) (*Certificate, error) {
 // the GODEBUG environment variable.
 func ParseCertificate(der []byte) (*Certificate, error) {
 	cert, err := parseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	if len(der) != len(cert.Raw) {
+		return nil, errors.New("x509: trailing data")
+	}
+	return cert, nil
+}
+
+// ParseCertificateLegacy parses certificates using excrypto's legacy TLS
+// compatibility rules, including accepting RSA SubjectPublicKeyInfo without
+// an encoded NULL AlgorithmIdentifier parameter.
+func ParseCertificateLegacy(der []byte) (*Certificate, error) {
+	cert, err := parseCertificate(der, true)
 	if err != nil {
 		return nil, err
 	}

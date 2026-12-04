@@ -7,12 +7,16 @@
 package fips140only
 
 import (
+	cryptorand "crypto/rand"
 	"io"
 
 	"github.com/runZeroInc/excrypto/crypto/internal/fips140/drbg"
 )
 
 func ApprovedRandomReader(r io.Reader) bool {
+	if r == cryptorand.Reader {
+		return true
+	}
 	_, ok := r.(drbg.DefaultReader)
 	return ok
 }
