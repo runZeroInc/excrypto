@@ -17,7 +17,6 @@ import (
 	"github.com/runZeroInc/excrypto/internal/testenv"
 	"math/big"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -2139,11 +2138,7 @@ func makeConstraintsLeafCert(leaf leafSpec, key *ecdsa.PrivateKey, parent *Certi
 			template.EmailAddresses = append(template.EmailAddresses, name[6:])
 
 		case strings.HasPrefix(name, "uri:"):
-			uri, err := url.Parse(name[4:])
-			if err != nil {
-				return nil, fmt.Errorf("cannot parse URI %q: %s", name[4:], err)
-			}
-			template.URIs = append(template.URIs, uri)
+			template.URIs = append(template.URIs, name[4:])
 
 		case strings.HasPrefix(name, "unknown:"):
 			// This is a special case for testing unknown

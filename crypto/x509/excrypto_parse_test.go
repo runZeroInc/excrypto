@@ -224,7 +224,7 @@ func TestParseGeneralNamesAllForms(t *testing.T) {
 	if cert.DirectoryNames[0].CommonName != "Directory" {
 		t.Errorf("DirectoryNames[0].CommonName = %q, want Directory", cert.DirectoryNames[0].CommonName)
 	}
-	if got := cert.URIs[0].String(); got != badURI {
+	if got := cert.URIs[0]; got != badURI {
 		t.Errorf("URIs[0] = %q, want %q", got, badURI)
 	}
 	if len(cert.IANOtherNames) != 1 || len(cert.IANDirectoryNames) != 1 || len(cert.IANRegisteredIDs) != 1 ||
