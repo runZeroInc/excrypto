@@ -34,7 +34,6 @@ import (
 	"math"
 	"math/big"
 	"net"
-	"net/url"
 	"reflect"
 	"runtime"
 	"slices"
@@ -670,14 +669,6 @@ func parseCIDR(s string) *net.IPNet {
 	return net
 }
 
-func parseURI(s string) *url.URL {
-	uri, err := url.Parse(s)
-	if err != nil {
-		panic(err)
-	}
-	return uri
-}
-
 func TestCreateSelfSignedCertificate(t *testing.T) {
 	random := rand.Reader
 
@@ -760,7 +751,7 @@ func TestCreateSelfSignedCertificate(t *testing.T) {
 			DNSNames:       []string{"test.example.com"},
 			EmailAddresses: []string{"gopher@golang.org"},
 			IPAddresses:    []net.IP{net.IPv4(127, 0, 0, 1).To4(), net.ParseIP("2001:4860:0:2001::68")},
-			URIs:           []*url.URL{parseURI("https://foo.com/wibble#foo")},
+			URIs:           []string{"https://foo.com/wibble#foo"},
 
 			Policies:                []OID{mustNewOIDFromInts([]uint64{1, 2, 3, math.MaxUint32, math.MaxUint64})},
 			PermittedDNSDomains:     []string{".example.com", "example.com"},
@@ -895,7 +886,7 @@ func TestCreateSelfSignedCertificate(t *testing.T) {
 			t.Errorf("%s: SAN emails differ from template. Got %v, want %v", test.name, cert.EmailAddresses, template.EmailAddresses)
 		}
 
-		if len(cert.URIs) != 1 || cert.URIs[0].String() != "https://foo.com/wibble#foo" {
+		if len(cert.URIs) != 1 || cert.URIs[0] != "https://foo.com/wibble#foo" {
 			t.Errorf("%s: URIs differ from template. Got %v, want %v", test.name, cert.URIs, template.URIs)
 		}
 
@@ -3298,11 +3289,7 @@ func TestIA5SANEnforcement(t *testing.T) {
 		t.Fatalf("ecdsa.GenerateKey failed: %s", err)
 	}
 
-	testURL, err := url.Parse("https://example.com/")
-	if err != nil {
-		t.Fatalf("url.Parse failed: %s", err)
-	}
-	testURL.RawQuery = "∞"
+	testURL := "https://example.com/?∞"
 
 	marshalTests := []struct {
 		name          string
@@ -3329,7 +3316,7 @@ func TestIA5SANEnforcement(t *testing.T) {
 			name: "marshal: unicode uniformResourceIdentifier",
 			template: &Certificate{
 				SerialNumber: big.NewInt(0),
-				URIs:         []*url.URL{testURL},
+				URIs:         []string{testURL},
 			},
 			expectedError: "x509: \"https://example.com/?∞\" cannot be encoded as an IA5String",
 		},
@@ -3662,19 +3649,13 @@ func certPoolEqual(a, b *CertPool) bool {
 }
 
 func TestCertificateRequestRoundtripFields(t *testing.T) {
-	urlA, err := url.Parse("https://example.com/_")
-	if err != nil {
-		t.Fatal(err)
-	}
-	urlB, err := url.Parse("https://example.org/_")
-	if err != nil {
-		t.Fatal(err)
-	}
+	urlA := "https://example.com/_"
+	urlB := "https://example.org/_"
 	in := &CertificateRequest{
 		DNSNames:       []string{"example.com", "example.org"},
 		EmailAddresses: []string{"a@example.com", "b@example.com"},
 		IPAddresses:    []net.IP{net.IPv4(192, 0, 2, 0), net.IPv6loopback},
-		URIs:           []*url.URL{urlA, urlB},
+		URIs:           []string{urlA, urlB},
 	}
 	out := marshalAndParseCSR(t, in)
 
@@ -5689,7 +5670,7 @@ func TestCreateCertificateEmptySANNames(t *testing.T) {
 	testcases := map[string][]any{
 		"dNSName":                   {""},
 		"rfc822Name":                {""},
-		"uniformResourceIdentifier": {nil, &url.URL{}},
+		"uniformResourceIdentifier": {""},
 		"iPAddress":                 {nil, []byte{}, []byte{1}, bytes.Repeat([]byte{0}, 17)},
 	}
 
@@ -5710,11 +5691,7 @@ func TestCreateCertificateEmptySANNames(t *testing.T) {
 				case "rfc822Name":
 					tmpl.EmailAddresses = []string{sanValue.(string)}
 				case "uniformResourceIdentifier":
-					if sanValue == nil {
-						tmpl.URIs = []*url.URL{nil}
-					} else {
-						tmpl.URIs = []*url.URL{sanValue.(*url.URL)}
-					}
+					tmpl.URIs = []string{sanValue.(string)}
 				case "iPAddress":
 					if sanValue == nil {
 						tmpl.IPAddresses = nil
@@ -6189,10 +6166,7 @@ func TestIA5SANNonEnforcement(t *testing.T) {
 		t.Fatalf("ecdsa.GenerateKey failed: %s", err)
 	}
 
-	testURL, err := url.Parse("https://example.com/?∞")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testURL := "https://example.com/?∞"
 
 	marshalTests := []struct {
 		name          string
@@ -6217,7 +6191,7 @@ func TestIA5SANNonEnforcement(t *testing.T) {
 			name: "marshal: unicode uniformResourceIdentifier",
 			template: &Certificate{
 				SerialNumber: big.NewInt(0),
-				URIs:         []*url.URL{testURL},
+				URIs:         []string{testURL},
 			},
 		},
 	}

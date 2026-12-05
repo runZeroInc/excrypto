@@ -766,12 +766,7 @@ func (c *Certificate) JsonifyExtensions() (*CertificateExtensions, UnknownCertif
 			exts.SubjectAltName.IPAddresses = c.IPAddresses
 			exts.SubjectAltName.OtherNames = c.OtherNames
 			exts.SubjectAltName.RegisteredIDs = c.RegisteredIDs
-			exts.SubjectAltName.URIs = make([]string, 0, len(c.URIs))
-			for _, uri := range c.URIs {
-				if uri != nil {
-					exts.SubjectAltName.URIs = append(exts.SubjectAltName.URIs, uri.String())
-				}
-			}
+			exts.SubjectAltName.URIs = c.URIs
 		} else if e.Id.Equal(oidExtIssuerAltName) {
 			exts.IssuerAltName = new(GeneralNames)
 			exts.IssuerAltName.DirectoryNames = c.IANDirectoryNames
@@ -781,12 +776,7 @@ func (c *Certificate) JsonifyExtensions() (*CertificateExtensions, UnknownCertif
 			exts.IssuerAltName.IPAddresses = c.IANIPAddresses
 			exts.IssuerAltName.OtherNames = c.IANOtherNames
 			exts.IssuerAltName.RegisteredIDs = c.IANRegisteredIDs
-			exts.IssuerAltName.URIs = make([]string, 0, len(c.IANURIs))
-			for _, uri := range c.IANURIs {
-				if uri != nil {
-					exts.IssuerAltName.URIs = append(exts.IssuerAltName.URIs, uri.String())
-				}
-			}
+			exts.IssuerAltName.URIs = c.IANURIs
 		} else if e.Id.Equal(oidExtNameConstraints) {
 			exts.NameConstraints = new(NameConstraints)
 			exts.NameConstraints.Critical = c.PermittedDNSDomainsCritical

@@ -45,7 +45,6 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"net/url"
 	"strconv"
 	"time"
 
@@ -1059,7 +1058,7 @@ type Certificate struct {
 	DNSNames       []string
 	EmailAddresses []string
 	IPAddresses    []net.IP
-	URIs           []*url.URL
+	URIs           []string
 	DirectoryNames []pkix.Name
 	EDIPartyNames  []pkix.EDIPartyName
 	OtherNames     []pkix.OtherName
@@ -1072,7 +1071,7 @@ type Certificate struct {
 	IANIPAddresses    []net.IP
 	IANOtherNames     []pkix.OtherName
 	IANRegisteredIDs  []asn1.ObjectIdentifier
-	IANURIs           []*url.URL
+	IANURIs           []string
 
 	NoticeRefNumbers     [][]NoticeNumber
 	UserNotices          [][]UserNotice
@@ -1588,7 +1587,7 @@ func oidInExtensions(oid asn1.ObjectIdentifier, extensions []pkix.Extension) boo
 
 // marshalSANs marshals a list of addresses into a the contents of an X.509
 // SubjectAlternativeName extension.
-func marshalSANs(dnsNames, emailAddresses []string, ipAddresses []net.IP, uris []*url.URL) (derBytes []byte, err error) {
+func marshalSANs(dnsNames, emailAddresses []string, ipAddresses []net.IP, uris []string) (derBytes []byte, err error) {
 	var rawValues []asn1.RawValue
 	for _, name := range dnsNames {
 		if len(name) == 0 {
@@ -1620,14 +1619,13 @@ func marshalSANs(dnsNames, emailAddresses []string, ipAddresses []net.IP, uris [
 		rawValues = append(rawValues, asn1.RawValue{Tag: nameTypeIP, Class: 2, Bytes: ip})
 	}
 	for _, uri := range uris {
-		if uri == nil || len(uri.String()) == 0 {
-			return nil, errors.New("x509: URIs cannot contain a nil or empty URI")
+		if len(uri) == 0 {
+			return nil, errors.New("x509: URIs cannot contain an empty string")
 		}
-		uriStr := uri.String()
-		if err := isIA5String(uriStr); err != nil {
+		if err := isIA5String(uri); err != nil {
 			return nil, err
 		}
-		rawValues = append(rawValues, asn1.RawValue{Tag: nameTypeURI, Class: 2, Bytes: []byte(uriStr)})
+		rawValues = append(rawValues, asn1.RawValue{Tag: nameTypeURI, Class: 2, Bytes: []byte(uri)})
 	}
 	return asn1.Marshal(rawValues)
 }
@@ -2416,7 +2414,7 @@ type CertificateRequest struct {
 	DNSNames       []string
 	EmailAddresses []string
 	IPAddresses    []net.IP
-	URIs           []*url.URL
+	URIs           []string
 }
 
 // These structures reflect the ASN.1 structure of X.509 certificate

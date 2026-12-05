@@ -21,7 +21,6 @@ import (
 	"github.com/runZeroInc/excrypto/internal/godebug"
 	"math/big"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -473,7 +472,7 @@ func forEachSAN(der cryptobyte.String, callback func(tag int, data []byte) error
 	return nil
 }
 
-func parseSANExtension(der cryptobyte.String) (dnsNames, emailAddresses []string, ipAddresses []net.IP, uris []*url.URL, err error) {
+func parseSANExtension(der cryptobyte.String) (dnsNames, emailAddresses []string, ipAddresses []net.IP, uris []string, err error) {
 	err = forEachSAN(der, func(tag int, data []byte) error {
 		switch tag {
 		case nameTypeEmail:
@@ -489,7 +488,7 @@ func parseSANExtension(der cryptobyte.String) (dnsNames, emailAddresses []string
 			}
 			dnsNames = append(dnsNames, string(name))
 		case nameTypeURI:
-			uris = append(uris, parseURIName(string(data)))
+			uris = append(uris, string(data))
 		case nameTypeIP:
 			switch len(data) {
 			case net.IPv6len:

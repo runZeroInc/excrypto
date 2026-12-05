@@ -600,15 +600,7 @@ func checkChainConstraints(chain []*Certificate) error {
 			}
 		}
 
-		uriStrings := make([]string, 0, len(c.URIs))
-		for _, uri := range c.URIs {
-			if uri != nil {
-				uriStrings = append(uriStrings, uri.String())
-			} else {
-				uriStrings = append(uriStrings, "")
-			}
-		}
-		uris, err := parseURIs(uriStrings)
+		uris, err := parseURIs(c.URIs)
 		if err != nil {
 			return err
 		}

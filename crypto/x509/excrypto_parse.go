@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -43,20 +42,10 @@ var (
 	oidPolicyQualifierUserNotice = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 2, 2}
 )
 
-// parseURIName returns the parsed form of a URI general name. A value that
-// net/url rejects is kept verbatim as an opaque URL so String returns it
-// unchanged.
-func parseURIName(s string) *url.URL {
-	if u, err := url.Parse(s); err == nil {
-		return u
-	}
-	return &url.URL{Opaque: s}
-}
-
 // parseGeneralNames parses a GeneralNames sequence (RFC 5280, 4.2.1.6) into
 // every name form. Under permissive parsing, names that fail to decode are
 // returned in failedToParse instead of failing the call.
-func parseGeneralNames(value []byte) (otherNames []pkix.OtherName, dnsNames, emailAddresses []string, uris []*url.URL, directoryNames []pkix.Name, ediPartyNames []pkix.EDIPartyName, ipAddresses []net.IP, registeredIDs []asn1.ObjectIdentifier, failedToParse []asn1.RawValue, err error) {
+func parseGeneralNames(value []byte) (otherNames []pkix.OtherName, dnsNames, emailAddresses, uris []string, directoryNames []pkix.Name, ediPartyNames []pkix.EDIPartyName, ipAddresses []net.IP, registeredIDs []asn1.ObjectIdentifier, failedToParse []asn1.RawValue, err error) {
 	var seq asn1.RawValue
 	if _, err = asn1.Unmarshal(value, &seq); err != nil {
 		return
@@ -117,7 +106,7 @@ func parseGeneralNames(value []byte) (otherNames []pkix.OtherName, dnsNames, ema
 			}
 			ediPartyNames = append(ediPartyNames, ediName)
 		case 6:
-			uris = append(uris, parseURIName(string(v.Bytes)))
+			uris = append(uris, string(v.Bytes))
 		case 7:
 			switch len(v.Bytes) {
 			case net.IPv4len, net.IPv6len:
